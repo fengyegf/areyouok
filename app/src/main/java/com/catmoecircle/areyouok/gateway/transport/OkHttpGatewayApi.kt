@@ -8,6 +8,9 @@ import com.catmoecircle.areyouok.gateway.protocol.CreateSessionRequest
 import com.catmoecircle.areyouok.gateway.protocol.CreateSessionResponse
 import com.catmoecircle.areyouok.gateway.protocol.ErrorBody
 import com.catmoecircle.areyouok.gateway.protocol.EventsPage
+import com.catmoecircle.areyouok.gateway.protocol.GoalAction
+import com.catmoecircle.areyouok.gateway.protocol.GoalActionRequest
+import com.catmoecircle.areyouok.gateway.protocol.GoalActionResponse
 import com.catmoecircle.areyouok.gateway.protocol.GatewayJson
 import com.catmoecircle.areyouok.gateway.protocol.HealthResponse
 import com.catmoecircle.areyouok.gateway.protocol.Intervention
@@ -310,6 +313,31 @@ class OkHttpGatewayApi(
                 "切换智能体团队协作失败：网关回显 enabled=${response.enabled}（请求 $enabled）",
             )
         }
+        return response
+    }
+
+    /**
+     * POST /v1/sessions/{id}/goal：目标写操作（契约 `docs/goal-card.md` §3）。
+     *
+     * 请求体只带 action（edit 时再带 objective）；clear 响应里的 `goal` 为 null，
+     * repository 据此把本地投影清掉、卡片消失。
+     */
+    override suspend fun goalAction(
+        sessionId: String,
+        action: GoalAction,
+        objective: String?,
+    ): GoalActionResponse {
+        val body = GoalActionRequest(
+            action = action,
+            objective = objective?.takeIf { it.isNotBlank() },
+        )
+        val text = post(
+            "/sessions/${pathSegment(sessionId)}/goal",
+            json.encodeToString(GoalActionRequest.serializer(), body),
+        )
+        val response = decodeOrThrow<GoalActionResponse>(text)
+        // 失败信封（HTTP 200 + ok:false）沿用统一错误体系。
+        throwIfNotOk(response.ok, text, "更新目标失败")
         return response
     }
 

@@ -1,5 +1,6 @@
 package com.catmoecircle.areyouok.gateway.transport
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -57,6 +58,41 @@ class GatewayEndpointAddressTest {
         )
         for (url in misses) {
             assertNull("不应判为虚拟地址：$url", GatewayEndpoint.virtualAddressHint(url))
+        }
+    }
+
+    @Test
+    fun `link kind follows the address not the gateway lan flag`() {
+        // 局域网：私有 IPv4、IPv6 ULA/链路本地、mDNS 主机名。
+        val lan = listOf(
+            "http://192.168.1.5:7788",
+            "10.0.0.9",
+            "http://172.20.10.2:7788",
+            "http://[fd00::1]:7788",
+            "http://[fe80::abc]:7788",
+            "http://my-pc.local:7788",
+        )
+        for (url in lan) {
+            assertEquals("应判为局域网：$url", GatewayLinkKind.LAN, GatewayEndpoint.linkKind(url))
+        }
+
+        // 公网 IP 字面量：IPv4 / IPv6 都属于直连。
+        val direct = listOf(
+            "https://[2409:8a62:5053:2e20::1]:7789",
+            "https://8.8.8.8:7789",
+        )
+        for (url in direct) {
+            assertEquals("应判为直连：$url", GatewayLinkKind.DIRECT, GatewayEndpoint.linkKind(url))
+        }
+
+        // 域名与 CGNAT/Tailscale：远程连接。
+        val remote = listOf(
+            "https://gw.example.com:7789",
+            "http://100.111.72.120:7788",
+            "",
+        )
+        for (url in remote) {
+            assertEquals("应判为远程：$url", GatewayLinkKind.REMOTE, GatewayEndpoint.linkKind(url))
         }
     }
 }

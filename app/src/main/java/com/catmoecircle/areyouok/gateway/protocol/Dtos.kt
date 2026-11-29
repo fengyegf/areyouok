@@ -196,6 +196,23 @@ data class SessionSummary(
     /** 当前会话的「智能体团队协作」开关；没有 `agentTeam` 投影（含子会话）时为 null。 */
     val teamEnabled: Boolean?
         get() = projections?.values?.agentTeam?.enabled
+
+    /**
+     * 当前会话的目标（DSH `goal` 投影）。
+     *
+     * 没有目标、或旧网关没有该键时为 null；`phase == complete` 的目标由 UI 决定是否隐藏。
+     */
+    val goal: SessionGoal?
+        get() = projections?.values?.goal?.goal
+
+    /**
+     * 当前会话的任务清单（DSH `todos` 投影）；没有清单时为空。
+     *
+     * `todos` 是 `summary:false` 投影：`session/list` 不带它，跟随会话后网关
+     * 补的精确投影快照才带；所以这里只做展示用的兜底，不参与「会话是否空白」判断。
+     */
+    val todos: List<SessionTodo>
+        get() = projections?.values?.todos.orEmpty()
 }
 
 /** DSH 会话投影（只取 UI 需要的字段，其余忽略）。 */
@@ -226,6 +243,102 @@ data class SessionProjectionValues(
      * 只有根会话才有这个键；子代理会话没有（UI 在子会话里不渲染团队开关）。
      */
     val agentTeam: SessionAgentTeam? = null,
+    /**
+     * 目标投影（DSH `goal`）：`{"goal":{…}|null,"roundsStarted","createdAt","updatedAt"}`。
+     *
+     * 键始终存在：`goal` 为 null 表示当前没有目标（已删除/从未创建）。
+     */
+    val goal: SessionGoalProjection? = null,
+    /**
+     * 任务清单投影（DSH `todos`，`summary:false` 的投影）。
+     *
+     * 形状是 `[{content, status}]`；`turn/start` 后 DSH 会把它重置成 null。
+     * 只有跟随会话时网关补的精确投影快照才会带这个键，`session/list` 里没有；
+     * 因此合并时「缺省 / null」不覆盖已有列表（见 [mergeWith]）。
+     */
+    val todos: List<SessionTodo>? = null,
+)
+
+/**
+ * 任务清单里的一行（DSH `todos` 投影的元素）。
+ *
+ * `status` ∈ [STATUS_PENDING] / [STATUS_IN_PROGRESS] / [STATUS_COMPLETED]。
+ */
+@Serializable
+data class SessionTodo(
+    val content: String = "",
+    val status: String = STATUS_PENDING,
+) {
+    val isCompleted: Boolean get() = status == STATUS_COMPLETED
+    val isInProgress: Boolean get() = status == STATUS_IN_PROGRESS
+    /** 未知状态（新版本 DSH 扩展）也按待处理展示，与进度摘要的减法统计保持一致。 */
+    val isPending: Boolean get() = !isCompleted && !isInProgress
+
+    companion object {
+        const val STATUS_PENDING = "pending"
+        const val STATUS_IN_PROGRESS = "in_progress"
+        const val STATUS_COMPLETED = "completed"
+    }
+}
+
+/**
+ * DSH `goal` 会话投影的裁剪视图。
+ *
+ * 真实形状（实测网关缓存）：`{goal:{id,revision,objective,phase,maxGoalRounds,blockedReason?},
+ * roundsStarted,createdAt,updatedAt}`；没有当前目标时整个 `goal` 是 `null`。
+ */
+@Serializable
+data class SessionGoalProjection(
+    val goal: SessionGoal? = null,
+    /** 已经开始的回合数（本卡片只透传，不展示）。 */
+    val roundsStarted: Int = 0,
+    val createdAt: Long? = null,
+    val updatedAt: Long? = null,
+)
+
+/**
+ * DSH `GoalView`（目标本体）。
+ *
+ * 全部字段给默认值并忽略未知字段：`activation` 等进程本地字段客户端不消费。
+ * `phase` ∈ [PHASE_ACTIVE] / [PHASE_PAUSED] / [PHASE_BLOCKED] / [PHASE_COMPLETE]。
+ */
+@Serializable
+data class SessionGoal(
+    val id: String = "",
+    val revision: Long = 0L,
+    val objective: String = "",
+    /** `active` / `paused` / `blocked` / `complete`。 */
+    val phase: String = PHASE_ACTIVE,
+    val maxGoalRounds: Int = 0,
+    /** 只在 `blocked` 时出现。 */
+    val blockedReason: GoalBlockReason? = null,
+) {
+    /** 目标已经完成：输入框托盘的卡片不展示。 */
+    val isComplete: Boolean get() = phase == PHASE_COMPLETE
+
+    /** 目标处于暂停态：菜单里第二行显示「恢复目标」而不是「暂停目标」。 */
+    val isPaused: Boolean get() = phase == PHASE_PAUSED
+
+    /**
+     * 目标已停止续行（暂停或受阻）：菜单里第二行给「恢复目标」。
+     *
+     * 与桌面端一致：`resume = phase !== 'active'`，受阻的目标也能恢复。
+     */
+    val isResumable: Boolean get() = phase != PHASE_ACTIVE
+
+    companion object {
+        const val PHASE_ACTIVE = "active"
+        const val PHASE_PAUSED = "paused"
+        const val PHASE_BLOCKED = "blocked"
+        const val PHASE_COMPLETE = "complete"
+    }
+}
+
+/** DSH `blockedReason`：目标受阻塞时的原因（`{code,message}`）。 */
+@Serializable
+data class GoalBlockReason(
+    val code: String = "",
+    val message: String = "",
 )
 
 /** DSH `sessionListMetadata` 投影：`blank` 为列表侧的空白标记。 */
@@ -406,6 +519,16 @@ data class TeamActivity(
     val inProgressTasks: Int get() = team?.tasks.orEmpty().count { it.isInProgress }
     val pendingTasks: Int get() = team?.tasks.orEmpty().count { it.isPending }
 
+    /**
+     * 有子智能体仍在运行的根会话 id。
+     *
+     * 主会话的 `turn/end` 只代表主代理这一轮结束，它派出去的子代理可能还在干活；
+     * 侧边栏据此把主会话继续显示成「运行中」，直到所有子代理都结束。
+     * null 表示这份活动不属于任何会话、或没有子代理在运行。
+     */
+    val runningSubagentRootSessionId: String?
+        get() = sessionId?.takeIf { runningSubagents > 0 }
+
     /** 三个区都没内容：面板显示空态。 */
     val isEmpty: Boolean
         get() = subagents.isEmpty() && jobs.isEmpty() && team?.tasks.isNullOrEmpty()
@@ -494,6 +617,14 @@ data class MessageSource(
     val summary: String? = null,
     val senderSessionId: String? = null,
     val rpcId: String? = null,
+    /**
+     * 子代理结算通知（`subagent-settled`）的结束原因：
+     * `completed` / `aborted` / `error` / `max-tokens` / `refusal`。
+     *
+     * 桌面端据此把「子智能体已完成任务」和「子智能体执行失败」区分开；
+     * 缺字段（历史通知或旧后端）时按「子任务状态更新」展示。
+     */
+    val stopReason: String? = null,
 )
 
 @Serializable
@@ -995,6 +1126,67 @@ fun SessionSummary.withAgentTeamEnabled(enabled: Boolean): SessionSummary = copy
     },
 )
 
+/**
+ * 乐观更新：用 [goal] 覆盖 `projections.values.goal`，其余投影字段原样保留。
+ *
+ * 非 null 时按 DSH `GoalView` 包成 `{goal,roundsStarted,createdAt,updatedAt}`：
+ * 已有投影的 `roundsStarted`/`createdAt` 保留，避免目标操作后「已开始回合数」被清零；
+ * null 表示目标已删除，直接把整个投影值置 null（卡片随之消失）。
+ */
+fun SessionSummary.withGoal(goal: SessionGoal?): SessionSummary = copy(
+    projections = projections.withValues { values ->
+        if (goal == null) {
+            values.copy(goal = null)
+        } else {
+            val existing = values.goal
+            values.copy(
+                goal = SessionGoalProjection(
+                    goal = goal,
+                    roundsStarted = existing?.roundsStarted ?: 0,
+                    createdAt = existing?.createdAt,
+                    updatedAt = existing?.updatedAt,
+                ),
+            )
+        }
+    },
+)
+
+/**
+ * 合并两套投影：[other] 里非空的字段覆盖本对象的同名字段。
+ *
+ * `session.updated` 的增量投影只会带变化过的 key（其余字段解析成 null），
+ * 所以不能整体替换——否则一条只带 `agentTeam` 的增量会把 modelSelection /
+ * permissions 一起抹掉。
+ */
+fun SessionProjections?.mergeWith(other: SessionProjections?): SessionProjections? {
+    if (other == null) return this
+    if (this == null) return other
+    return copy(
+        kind = other.kind ?: kind,
+        asOfSeq = other.asOfSeq ?: asOfSeq,
+        values = values.mergeWith(other.values),
+    )
+}
+
+private fun SessionProjectionValues?.mergeWith(other: SessionProjectionValues?): SessionProjectionValues? {
+    if (other == null) return this
+    if (this == null) return other
+    return SessionProjectionValues(
+        title = other.title ?: title,
+        sessionListMetadata = other.sessionListMetadata ?: sessionListMetadata,
+        modelSelection = other.modelSelection ?: modelSelection,
+        permissions = other.permissions ?: permissions,
+        agentTeam = other.agentTeam ?: agentTeam,
+        // `goal` 直接取来值：网关 session.updated 的 values 是全量合并结果，
+        // `goal:null` 表示目标已清除，不能像其它投影那样保留旧值。
+        goal = other.goal,
+        // `todos` 是 summary:false 投影：`session/list` 与部分增量里没有这个键
+        // （解析成 null），只有跟随会话补的精确快照/任务变更才带。缺省时保留旧值，
+        // 否则一次普通会话刷新就会把任务清单抹掉；空清单是 `[]`，能正常清除。
+        todos = other.todos ?: todos,
+    )
+}
+
 private fun SessionProjections?.withValues(
     transform: (SessionProjectionValues) -> SessionProjectionValues,
 ): SessionProjections {
@@ -1098,6 +1290,43 @@ data class SetTeamEnabledResponse(
     val enabled: Boolean? = null,
 )
 
+/**
+ * POST /v1/sessions/{id}/goal 的动作（wire 值即 DSH goal 系列方法名）。
+ *
+ * 契约见 `docs/goal-card.md` §3：`edit` / `pause` / `resume` / `clear`。
+ */
+@Serializable
+enum class GoalAction(val wire: String) {
+    @SerialName("edit") EDIT("edit"),
+    @SerialName("pause") PAUSE("pause"),
+    @SerialName("resume") RESUME("resume"),
+    @SerialName("clear") CLEAR("clear"),
+}
+
+/**
+ * POST /v1/sessions/{id}/goal 的请求体：`{action, objective?}`。
+ *
+ * `objective` 只有 `edit` 需要；其它动作不传（`explicitNulls=false` 时字段不出现在 JSON 里）。
+ */
+@Serializable
+data class GoalActionRequest(
+    val action: GoalAction,
+    val objective: String? = null,
+)
+
+/**
+ * POST /v1/sessions/{id}/goal 的响应：`{ok, sessionId, goal}`。
+ *
+ * `clear` 成功后 `goal` 为 null（目标已删除）；其它动作返回更新后的 `GoalView`。
+ * 兼容 200 + `{ok:false,error}` 的错误信封（字段全有默认值，不会解码失败）。
+ */
+@Serializable
+data class GoalActionResponse(
+    val ok: Boolean = true,
+    val sessionId: String? = null,
+    val goal: SessionGoal? = null,
+)
+
 @Serializable
 data class AnswerRequest(
     val value: JsonElement,
@@ -1184,7 +1413,7 @@ object InterventionAnswer {
  * `GET /v1/translate/providers` 的响应：可用翻译服务与限制。
  *
  * 客户端只用它做两件事：
- * - 读 `maxTextChars` 决定思考链分段大小（见 `splitForTranslation`）；
+ * - 读 `maxTextChars` 决定思考链分段大小（见 `reasoningFragments`）；
  * - 需要时展示 provider 的展示名。设置页的 Bing/Google 单选是写死的，
  *   不依赖这个端点，网关没实现也不影响翻译开关。
  */

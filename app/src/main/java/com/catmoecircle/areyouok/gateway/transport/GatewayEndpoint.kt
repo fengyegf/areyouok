@@ -3,6 +3,24 @@ package com.catmoecircle.areyouok.gateway.transport
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /**
+ * 连接方式：UI 与通知里「局域网 / 直连 / 远程连接」这类文案据此生成。
+ *
+ * 不能用 `/v1/health` 的 `lan` 字段当连接类型：它只表示「本网关开着局域网端口」，
+ * 和手机这次是从同一局域网连上来、还是从公网 IPv6 / DDNS 连上来无关，
+ * 拿它展示会把所有连接都说成局域网。
+ */
+enum class GatewayLinkKind {
+    /** 私有 IPv4、IPv6 ULA、链路本地地址或 `.local` 主机名：同一局域网。 */
+    LAN,
+
+    /** 公网 IP 字面量（IPv4 / IPv6）：按地址直连，中间没有域名。 */
+    DIRECT,
+
+    /** 域名或 CGNAT（Tailscale 等虚拟专网）：远程连接。 */
+    REMOTE,
+}
+
+/**
  * 一个网关实例的连接信息。
  *
  * [baseUrl] 是去掉尾部 `/` 的根地址（如 `http://192.168.1.5:7788`）；
@@ -51,6 +69,61 @@ data class GatewayEndpoint(
         }
 
         private val IPV4_PATTERN = Regex("^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$")
+
+        /**
+         * 按连接地址判定 [GatewayLinkKind]。
+         *
+         * 不能用网关自报的 `lan` 状态：那是「网关开着局域网端口」，不是这次连接的路径。
+         * 解析不出主机时按远程处理，宁可说远程也不谎称局域网。
+         */
+        fun linkKind(baseUrl: String?): GatewayLinkKind {
+            val host = baseUrl
+                ?.let(::normalizeBaseUrl)
+                ?.toHttpUrlOrNull()
+                ?.host
+                ?: return GatewayLinkKind.REMOTE
+            val address = GatewayPins.normalizeHost(host)
+            if (address.isEmpty()) return GatewayLinkKind.REMOTE
+            if (address.endsWith(".local")) return GatewayLinkKind.LAN
+            val ipv4 = ipv4Octets(address)
+            if (ipv4 != null) {
+                return when {
+                    isLanIpv4(ipv4) -> GatewayLinkKind.LAN
+                    isCgnatIpv4(ipv4) -> GatewayLinkKind.REMOTE
+                    else -> GatewayLinkKind.DIRECT
+                }
+            }
+            if (!address.contains(':')) return GatewayLinkKind.REMOTE
+            return if (isLanIpv6(address)) GatewayLinkKind.LAN else GatewayLinkKind.DIRECT
+        }
+
+        /** 解析 IPv4 字面量；不是合法 IPv4 时返回 null。 */
+        private fun ipv4Octets(host: String): List<Int>? {
+            val match = IPV4_PATTERN.matchEntire(host) ?: return null
+            val values = match.groupValues.drop(1).mapNotNull { it.toIntOrNull() }
+            if (values.size != 4 || values.any { it !in 0..255 }) return null
+            return values
+        }
+
+        /** 私有段（10/8、172.16/12、192.168/16）与链路本地 169.254/16。 */
+        private fun isLanIpv4(octets: List<Int>): Boolean {
+            val first = octets[0]
+            val second = octets[1]
+            return first == 10 ||
+                (first == 172 && second in 16..31) ||
+                (first == 192 && second == 168) ||
+                (first == 169 && second == 254)
+        }
+
+        /** `100.64.0.0/10`：运营商级 NAT / Tailscale 等虚拟专网，不属于同一局域网。 */
+        private fun isCgnatIpv4(octets: List<Int>): Boolean =
+            octets[0] == 100 && octets[1] in 64..127
+
+        /** `fc00::/7`（ULA）与 `fe80::/10`（链路本地）。 */
+        private fun isLanIpv6(address: String): Boolean =
+            address.startsWith("fc") || address.startsWith("fd") ||
+                address.startsWith("fe8") || address.startsWith("fe9") ||
+                address.startsWith("fea") || address.startsWith("feb")
 
         /**
          * 识别「手机连不上」的虚拟地址，命中时返回一句可直接展示的中文提示。

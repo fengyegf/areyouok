@@ -5,6 +5,7 @@ import com.catmoecircle.areyouok.gateway.protocol.MessageImage
 import com.catmoecircle.areyouok.gateway.protocol.Question
 import com.catmoecircle.areyouok.gateway.protocol.QuestionAnswer
 import com.catmoecircle.areyouok.gateway.transport.GatewayEndpoint
+import com.catmoecircle.areyouok.gateway.transport.GatewayLinkKind
 
 /** 连接状态机（交接文档 §13D：发现 → 连接 → 在线 → 错误/重连）。 */
 enum class ConnectionPhase {
@@ -24,7 +25,6 @@ data class ConnectionState(
     val endpoint: GatewayEndpoint? = null,
     /** 网关自报名字（health.name），用于状态栏展示。 */
     val name: String? = null,
-    val lan: Boolean = false,
     val serverVersion: String? = null,
     val serverSeq: Long = 0L,
     val attempt: Int = 0,
@@ -33,6 +33,10 @@ data class ConnectionState(
 ) {
     val isOnline: Boolean get() = phase.isOnline
     val isBusy: Boolean get() = phase.isBusy
+
+    /** 这次连接走的是局域网 / 公网直连 / 远程域名，文案据此区分。 */
+    val linkKind: GatewayLinkKind
+        get() = GatewayEndpoint.linkKind(endpoint?.baseUrl)
 
     val displayName: String
         get() = name?.takeIf { it.isNotBlank() } ?: endpoint?.name?.takeIf { it.isNotBlank() } ?: "未连接"
@@ -83,6 +87,13 @@ data class ChatMessage(
     val questions: List<Question> = emptyList(),
     /** 问答卡片里用户提交的回答（仅 [ChatRole.QUESTION] 使用）。 */
     val answers: List<QuestionAnswer> = emptyList(),
+    /**
+     * 机器注入通知的结束原因（`source.stopReason`，目前只有子代理结算带）。
+     *
+     * 仅 [ChatRole.SYSTEM] 使用：时间线据此把「子智能体已完成任务」
+     * 和「子智能体执行失败 / 已停止」区分开（对齐桌面端的 turn-trigger 卡片）。
+     */
+    val stopReason: String? = null,
 )
 
 enum class NoticeLevel { INFO, WARN, ERROR }

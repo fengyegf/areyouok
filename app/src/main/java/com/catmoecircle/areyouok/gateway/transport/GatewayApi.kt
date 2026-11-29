@@ -4,6 +4,8 @@ import com.catmoecircle.areyouok.gateway.protocol.ClientCertCaResponse
 import com.catmoecircle.areyouok.gateway.protocol.ClientCertEnrollResponse
 import com.catmoecircle.areyouok.gateway.protocol.CreateSessionResponse
 import com.catmoecircle.areyouok.gateway.protocol.EventsPage
+import com.catmoecircle.areyouok.gateway.protocol.GoalAction
+import com.catmoecircle.areyouok.gateway.protocol.GoalActionResponse
 import com.catmoecircle.areyouok.gateway.protocol.HealthResponse
 import com.catmoecircle.areyouok.gateway.protocol.Intervention
 import com.catmoecircle.areyouok.gateway.protocol.MessagesPage
@@ -183,6 +185,25 @@ interface GatewayApi {
         "当前网关不支持团队活动",
     )
 
+    /**
+     * POST /v1/sessions/{id}/goal：编辑 / 暂停 / 恢复 / 删除当前会话的目标。
+     *
+     * 目标本身随投影下发（`SessionSummary.goal`），这里只负责写操作。
+     * 默认实现直接抛 [GatewayException.CODE_UNSUPPORTED]：旧网关没有该端点时
+     * 卡片仍能看到（投影早就有），但操作会提示升级网关，聊天主流程不受影响。
+     *
+     * @param objective 仅 [GoalAction.EDIT] 使用：新的目标内容（调用方已 trim）。
+     */
+    suspend fun goalAction(
+        sessionId: String,
+        action: GoalAction,
+        objective: String? = null,
+    ): GoalActionResponse = throw GatewayException(
+        GatewayException.CODE_UNSUPPORTED,
+        0,
+        "当前网关不支持目标操作",
+    )
+
     suspend fun interventions(status: String = "pending"): List<Intervention>
 
     suspend fun answerIntervention(eventId: String, value: JsonElement): OkResponse
@@ -236,7 +257,7 @@ interface GatewayApi {
     /**
      * POST /v1/translate：把一段文本交给网关内置的翻译服务（思考链专用）。
      *
-     * 长文本由调用方先分段（见 `splitForTranslation`），这里只发一段；
+     * 长文本由调用方先按段落分段（见 `reasoningFragments`），这里只发一段；
      * 超时 / 限流 / 服务不可用都以 [GatewayException] 抛出，repository 会折成
      * 「翻译失败」状态，UI 不会因此中断。
      *
@@ -277,7 +298,7 @@ interface GatewayApi {
 fun Throwable.toUserMessage(): String = when (this) {
     is GatewayException -> userMessage()
     is java.net.UnknownHostException -> "无法解析网关地址"
-    is java.net.ConnectException -> "无法连接网关，请确认同一局域网"
+    is java.net.ConnectException -> "无法连接网关，请确认手机和电脑在同一局域网，或该公网地址可访问"
     is java.net.SocketTimeoutException -> "网关响应超时"
     is javax.net.ssl.SSLException -> sslUserMessage(this)
     else -> message ?: javaClass.simpleName

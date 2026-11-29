@@ -511,6 +511,35 @@ class ProtocolJsonTest {
     }
 
     @Test
+    fun `merging a partial projection keeps the fields it omits`() {
+        // session.updated 的增量只带变化过的 key：合并不能把 modelSelection /
+        // permissions 一起抹掉，否则团队开关之外的东西会随每条增量闪没。
+        val base = GatewayJson.json.decodeFromString<SessionSummary>(
+            """{"sessionId":"s1","projections":{"kind":"sequenced","asOfSeq":7,"values":{
+                "title":"标题",
+                "modelSelection":{"lastUsed":{"provider":"p","model":"m"}},
+                "permissions":{"currentValue":"read-only"},
+                "agentTeam":{"enabled":true,"tasks":[]}}}}""",
+        )
+        val increment = GatewayJson.json.decodeFromString<SessionSummary>(
+            """{"sessionId":"s1","projections":{"kind":"sequenced","asOfSeq":9,"values":{
+                "agentTeam":{"enabled":false,"tasks":[]}}}}""",
+        )
+
+        val merged = base.copy(projections = base.projections.mergeWith(increment.projections))
+
+        assertEquals(false, merged.teamEnabled)
+        assertEquals(9L, merged.projections?.asOfSeq)
+        assertEquals("m", merged.modelSelection?.model)
+        assertEquals("read-only", merged.permissionPreset)
+        assertEquals("标题", merged.displayTitle)
+
+        // 没有投影的一方不覆盖对方：null 增量保持原样，空投影也不会清掉已有字段。
+        assertEquals("m", base.copy(projections = base.projections.mergeWith(null)).modelSelection?.model)
+        assertEquals("标题", base.copy(projections = (null as SessionProjections?).mergeWith(base.projections)).displayTitle)
+    }
+
+    @Test
     fun `pair and create session responses`() {
         val pair = GatewayJson.json.decodeFromString<PairResponse>(
             """{"ok":true,"deviceToken":"t","deviceId":"d","expiresAt":null}""",
@@ -589,6 +618,8 @@ class ProtocolJsonTest {
         assertEquals(0, activity.pendingTasks)
         // 子智能体：空标题之外全部按契约字段落位（未知字段被忽略）。
         assertEquals(1, activity.runningSubagents)
+        // 子代理仍在跑：侧边栏据此把根会话继续显示成「运行中」。
+        assertEquals("session-root", activity.runningSubagentRootSessionId)
         val subagent = activity.subagents.single()
         assertEquals("session-child", subagent.id)
         assertEquals("session-root", subagent.parentSessionId)
@@ -614,6 +645,7 @@ class ProtocolJsonTest {
         assertTrue(empty.subagents.isEmpty())
         assertTrue(empty.jobs.isEmpty())
         assertTrue(empty.isEmpty)
+        assertNull(empty.runningSubagentRootSessionId)
 
         // agentTeam 投影只有 enabled/failure（旧 DSH 没 tasks）：默认空列表，旧字段保留。
         val summary = GatewayJson.json.decodeFromString<SessionSummary>(
