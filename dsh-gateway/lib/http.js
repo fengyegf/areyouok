@@ -98,6 +98,17 @@ const SUBAGENT_MODE_VALUES = new Set(['one-shot', 'continuable', 'unknown'])
 /** Preset value shape accepted by `/v1/sessions/{id}/permission` (`[a-z0-9-]+`). */
 const PRESET_VALUE_PATTERN = /^[a-z0-9-]+$/
 
+/** `/v1/sessions/{id}/goal` 接受的四个写操作。 */
+const GOAL_ACTIONS = new Set(['edit', 'pause', 'resume', 'clear'])
+
+/**
+ * `goals/*` 的链路层失败码：DSH 回环断了 / 超时 / 请求被取消。宿主根本没有该
+ * 端点的情况（未声明的 `/api/<method>` 直接 404，`dsh.js` 映射成 `not_found` +
+ * `HTTP 404`）由 {@link ApiServer} 的 #goalCall 单独识别。这类错误客户端应稍后
+ * 重试，而不是把它当作用户操作失败。
+ */
+const GOAL_UNAVAILABLE_CODES = new Set(['transport_error', 'timeout', 'aborted', 'not_connected', 'unavailable'])
+
 /** Stored-image attachment ids are opaque tokens; reject path-ish characters. Real DSH ids are `sha256:<hex>`, so `:` must stay allowed. */
 const ATTACHMENT_ID_PATTERN = /^[A-Za-z0-9._:-]{1,200}$/
 
@@ -151,6 +162,7 @@ const ROUTES = [
   ['POST', /^\/v1\/sessions\/([^/]+)\/model$/, 'sessionModel'],
   ['POST', /^\/v1\/sessions\/([^/]+)\/permission$/, 'sessionPermission'],
   ['POST', /^\/v1\/sessions\/([^/]+)\/team$/, 'sessionTeam'],
+  ['POST', /^\/v1\/sessions\/([^/]+)\/goal$/, 'sessionGoal'],
   ['GET', /^\/v1\/sessions\/([^/]+)\/activity$/, 'sessionActivity'],
   ['GET', /^\/v1\/models$/, 'models'],
   ['GET', /^\/v1\/permissions$/, 'permissions'],
@@ -1826,6 +1838,85 @@ export class ApiServer {
       throw new HttpError(502, 'dsh_unavailable', 'DSH could not save the team mode')
     }
     writeJson(res, 200, { ok: true, sessionId, enabled })
+  }
+
+  /**
+   * POST /v1/sessions/{id}/goal
+   *
+   * 会话目标的写操作（编辑 / 暂停 / 恢复 / 清除）。目标本体是会话投影，网关
+   * 不缓存，所以每次先用 `goals/get` 读当前 `{id, revision}`，再把这个 ref
+   * 原样传给 `goals/<action>`（wire args 是扁平的，没有 `request` 外壳，
+   * 只有 edit 自己有一个 `request:{objective}` 参数）。
+   *
+   * 返回的 GoalView 只是给 APK 做乐观更新用：真正的新状态由 DSH 的
+   * `goal/change` → 投影增量 → 网关 `session.updated` 推送。`clear` 之后
+   * 没有目标可回显，`goal` 固定为 `null`。
+   *
+   * 错误分两类：传输层（`transport_error` / `timeout` / `aborted` / 宿主没有
+   * 这个端点）→ 502 `dsh_unavailable`，客户端稍后重试；宿主语义拒绝（ref
+   * 过期、对已完成目标 resume 等）→ 400 `goal_rejected`，message 用宿主原文。
+   */
+  async hSessionGoal({ req, res, params }) {
+    const sessionId = decodeSegment(params[0])
+    const body = await readJsonBody(req, BODY_LIMIT)
+    const action = body.action
+    if (typeof action !== 'string' || !GOAL_ACTIONS.has(action)) {
+      throw new HttpError(400, 'invalid_request', 'action must be one of: edit, pause, resume, clear')
+    }
+    let objective
+    if (action === 'edit') {
+      if (typeof body.objective !== 'string' || body.objective.trim() === '') {
+        throw new HttpError(400, 'invalid_request', 'objective is required for edit')
+      }
+      objective = body.objective.trim()
+    }
+    const current = await this.#goalCall('goals/get', { agentId: sessionId })
+    if (current === null || typeof current !== 'object') {
+      throw new HttpError(409, 'no_goal', 'no current goal to mutate')
+    }
+    const ref = { id: current.id, revision: current.revision }
+    let goal = null
+    if (action === 'edit') {
+      goal = await this.#goalCall('goals/edit', { agentId: sessionId, ref, request: { objective } })
+    } else if (action === 'pause') {
+      goal = await this.#goalCall('goals/pause', { agentId: sessionId, ref })
+    } else if (action === 'resume') {
+      goal = await this.#goalCall('goals/resume', { agentId: sessionId, ref })
+    } else {
+      // clear 的返回值是墓碑 GoalRef，不是 GoalView；对客户端而言目标已经没了。
+      await this.#goalCall('goals/clear', { agentId: sessionId, ref })
+      goal = null
+    }
+    writeJson(res, 200, { ok: true, sessionId, goal: isRecord(goal) ? goal : null })
+  }
+
+  /**
+   * 调一个 `goals/*` 方法，并把 DSH 错误映射成 `/v1` 信封。
+   *
+   * `#dsh()` 自己抛的 HttpError（链路尚未就绪）原样向上走；`DshCallError`
+   * 才需要在这里分类。
+   *
+   * @param {string} method - `goals/get` 等。
+   * @param {object} args - 扁平的 wire args。
+   * @returns {Promise<unknown>}
+   */
+  async #goalCall(method, args) {
+    try {
+      return await this.#dsh().call(method, args)
+    } catch (error) {
+      if (error instanceof HttpError) throw error
+      const code = String(error?.code ?? '')
+      this.logger.warn?.(`${method} failed: ${code || error?.name || error}`)
+      // 老宿主没有 goals/*：/api/<method> 404 → dsh.js 报 not_found + HTTP 404。
+      const missingEndpoint = code === 'not_found' && /^HTTP 404\b/.test(String(error?.message ?? ''))
+      if (GOAL_UNAVAILABLE_CODES.has(code) || missingEndpoint) {
+        throw new HttpError(502, 'dsh_unavailable', 'the DSH goal service is unavailable')
+      }
+      const message = typeof error?.message === 'string' && error.message !== ''
+        ? error.message
+        : 'the DSH rejected the goal change'
+      throw new HttpError(400, 'goal_rejected', message)
+    }
   }
 
   /**

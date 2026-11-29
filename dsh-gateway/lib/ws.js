@@ -634,14 +634,56 @@ export class StreamServer {
       const pending = dsh.followSession(sessionId)
       if (pending !== null && typeof pending?.then === 'function') {
         Promise.resolve(pending).then(
-          () => this.failedFollows.delete(sessionId),
+          () => {
+            this.failedFollows.delete(sessionId)
+            this.#seedProjections(sessionId)
+          },
           (error) => this.#onFollowFailed(sessionId, error),
         )
       } else {
         this.failedFollows.delete(sessionId)
+        this.#seedProjections(sessionId)
       }
     } catch (error) {
       this.#onFollowFailed(sessionId, error)
+    }
+  }
+
+  /**
+   * 跟随成功后补一份「精确投影」快照。
+   *
+   * `session/list` 与控制流 baseline 只包含 summary 投影：`todos`（任务清单）这类
+   * `summary:false` 的投影不会出现在会话摘要里，APK 就只能看到空列表。DSH 的
+   * `session/projections` 返回 live 会话（必要时回放历史）的完整投影快照，
+   * 这里把它并进 hub 并广播 `session.updated`；之后的变化仍由控制流的
+   * projection 增量继续推送，不需要轮询。
+   *
+   * 失败只记 debug：补投影是增强能力，不能影响跟随本身。
+   *
+   * @param {string} sessionId - 刚跟随成功的会话。
+   */
+  #seedProjections(sessionId) {
+    const dsh = this.#dsh
+    if (dsh === null || typeof dsh.call !== 'function' || this.closed) return
+    const publish = (value) => {
+      if (this.closed) return
+      const values = value?.values
+      if (values === null || typeof values !== 'object' || Array.isArray(values)) return
+      const asOfSeq = Number.isFinite(value?.asOfSeq) ? Math.trunc(value.asOfSeq) : 0
+      this.hub?.applySessionSummary?.({
+        sessionId,
+        projections: { kind: 'sequenced', asOfSeq, values },
+      })
+    }
+    try {
+      Promise.resolve(dsh.call('session/projections', { request: { sessionId } })).then(
+        publish,
+        (error) => this.logger.debug?.(
+          `session/projections ${sessionId} failed: ${error?.code ?? error?.message ?? error}`,
+        ),
+      )
+    } catch (error) {
+      this.logger.debug?.(`session/projections ${sessionId} failed: ${error?.message ?? error}`)
     }
   }
 

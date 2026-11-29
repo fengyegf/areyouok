@@ -94,6 +94,10 @@ export const RPC_WIRE = Object.freeze({
   'session/list': { keys: ['_request'] },
   'session/create': { keys: ['request'] },
   'session/state': { keys: ['request'] },
+  // `session/projections` is a unary read: `{request:{sessionId}}` → exact
+  // projection snapshot (live session: full values, including `summary:false`
+  // units such as `todos`).
+  'session/projections': { keys: ['request'] },
   'session/events': { keys: ['request'] },
   'session/attachment': { keys: ['request'] },
   'session/prompt': { keys: ['request'] },
@@ -105,6 +109,13 @@ export const RPC_WIRE = Object.freeze({
   'commands/execute': { keys: ['agentId', 'line', 'submittedAttachments'], flat: true },
   // `agentTeams/setEnabled` is flat too: `agentId` scope + one boolean arg.
   'agentTeams/setEnabled': { keys: ['agentId', 'enabled'], flat: true },
+  // `goals/*` 也都是扁平 args：`agentId` scope，外加 `ref`（get 只要 agentId，
+  // edit 再多一个 `request:{objective}`）。
+  'goals/get': { keys: ['agentId'], flat: true },
+  'goals/edit': { keys: ['agentId', 'ref', 'request'], flat: true },
+  'goals/pause': { keys: ['agentId', 'ref'], flat: true },
+  'goals/resume': { keys: ['agentId', 'ref'], flat: true },
+  'goals/clear': { keys: ['agentId', 'ref'], flat: true },
   '$events/result': { keys: ['clientId', 'eventId', 'outcome'], flat: true },
 })
 
@@ -1054,6 +1065,15 @@ export class MockDsh {
       case 'agentTeams/setEnabled':
         // The real host answers void: success is the absence of an error.
         return undefined
+      case 'goals/get':
+        // 默认没有目标；测试用 `results.set('goals/get', view)` 编程一个 GoalView。
+        return undefined
+      case 'goals/edit':
+      case 'goals/pause':
+      case 'goals/resume':
+      case 'goals/clear':
+        // 真实宿主对不存在/已过期的目标回语义错误；成功路径由测试用 results.set 编程。
+        throw new MockDshError('goals/not-found', 'no current goal')
       case '$events/result':
         return this._acceptEventResult(parsed.flat, call)
       default:

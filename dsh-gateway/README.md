@@ -129,6 +129,7 @@ GET  /v1/sessions/{id}/attachments/{attId}?mediaType=&width=&height=&bytes=&name
 GET  /v1/sessions/{id}/image?path=      按需预览 PC 上的一张图片文件（绝对路径或相对会话目录，仅图片扩展名）
 POST /v1/sessions/{id}/interrupt        打断
 POST /v1/sessions/{id}/model            切换模型
+POST /v1/sessions/{id}/goal             目标操作 {action:"edit"|"pause"|"resume"|"clear",objective?}
 GET  /v1/models                         模型目录
 GET  /v1/interventions?status=pending   待审批/提问
 POST /v1/interventions/{eventId}/answer 回答
@@ -137,6 +138,10 @@ GET  /v1/translate/providers            翻译提供方/目标语言/长度上�
 POST /v1/translate                      翻译一段文本 {text,targetLanguage,sourceLanguage?,provider?}
 WS   /v1/stream                         长连接（hello/sub/ack/ping）
 ```
+
+`goal` 是会话投影，网关只额外暴露写操作：`POST /v1/sessions/{id}/goal` 先读当前目标的 `{id,revision}` 作为 ref，再调 DSH 的 `goals/edit|pause|resume|clear`，成功回显宿主的 GoalView（`clear` 为 `null`）；没有目标 409 `no_goal`，DSH 语义拒绝 400 `goal_rejected`（带宿主 message），链路失败或老宿主没有 `goals/*` 端点时 502 `dsh_unavailable`。真正的新状态仍由投影增量经 `/v1/stream` 推送。
+
+`todos`（任务清单）是 `summary:false` 的会话投影：`session/list` 与控制流 baseline 都不带它，只有 `session/projections` 的精确快照才有。网关在跟随一个会话成功后自动补一次 `session/projections {request:{sessionId}}`，把完整投影并进 hub 并以 `session.updated` 推给订阅设备（失败只记 debug，不影响跟随）；之后任务变化继续由控制流增量下发，APK 不需要轮询。
 
 鉴权：
 
