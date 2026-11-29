@@ -375,6 +375,24 @@ class GatewayRepository(
         )
     }
 
+    /**
+     * 忘掉某台网关：清掉用于「重连」的 [lastEndpoint]。
+     *
+     * 空闲状态下把连接状态里的 endpoint 也抹掉，否则设置页的「设备列表」会把
+     * 已删除的网关当成当前连接补回来。正在连接时由调用方先 [disconnect]。
+     */
+    fun forgetEndpoint(baseUrl: String) {
+        val remembered = lastEndpoint ?: return
+        val normalizedRemembered = GatewayEndpoint.normalizeBaseUrl(remembered.baseUrl)
+            ?: remembered.baseUrl
+        val normalizedTarget = GatewayEndpoint.normalizeBaseUrl(baseUrl) ?: baseUrl
+        if (normalizedRemembered != normalizedTarget) return
+        lastEndpoint = null
+        if (_connection.value.phase == ConnectionPhase.IDLE) {
+            _connection.value = ConnectionState()
+        }
+    }
+
     /** 主动拉一次全量状态（下拉刷新/从错误恢复）。 */
     fun refresh() {
         scope.launch {
@@ -393,7 +411,6 @@ class GatewayRepository(
         _connection.value = _connection.value.copy(
             phase = ConnectionPhase.CONNECTED,
             name = health?.name ?: _connection.value.name,
-            lan = health?.lan ?: _connection.value.lan,
             serverVersion = health?.dsh ?: _connection.value.serverVersion,
             error = null,
         )

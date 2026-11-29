@@ -79,6 +79,7 @@ import com.catmoecircle.areyouok.gateway.GatewaySettings
 import com.catmoecircle.areyouok.gateway.discovery.DiscoveredGateway
 import com.catmoecircle.areyouok.gateway.repository.ConnectionPhase
 import com.catmoecircle.areyouok.gateway.repository.ConnectionState
+import com.catmoecircle.areyouok.ui.gateway.connectionLinkLabel
 import com.catmoecircle.areyouok.ui.theme.AreYouOKTheme
 import com.catmoecircle.areyouok.ui.theme.CanvasLight
 import com.catmoecircle.areyouok.ui.theme.SettingsCanvasLight
@@ -117,7 +118,7 @@ internal enum class SettingsPage(@StringRes val titleRes: Int) {
  *
  * 结构：
  * - 根页面：连接设备 / 网关 / 客户端证书 / 通知 / 关于分类入口；
- * - 连接页：已连接过的设备 + 连接开关，末尾「添加连接」直接唤起扫码；
+ * - 连接页：已连接过的设备 + 连接开关（点设备行可移除），末尾「添加连接」直接唤起扫码；
  * - 网关页：自动发现同一局域网的 DSH 网关（点一下直连）+ 地址 / 配对码手动连接；
  * - 客户端证书：公网 mTLS 使用的证书列表，支持从网关导出的 .p12 手动导入；
  * - 工作步骤显示：聊天里工具调用细节的 4 个档位（简洁 / 标准 / 详细 / 完全展开）；
@@ -157,6 +158,7 @@ fun SettingsScreen(
     onScanImage: () -> Unit,
     onDisconnect: () -> Unit,
     onConnectDevice: (GatewaySettings.RecentGateway) -> Unit,
+    onDeleteDevice: (GatewaySettings.RecentGateway) -> Unit,
     onSelectDiscoveredGateway: (DiscoveredGateway) -> Unit,
     onClearError: () -> Unit,
     onNotificationsChange: (Boolean) -> Unit,
@@ -278,6 +280,7 @@ fun SettingsScreen(
                     busy = busy,
                     onConnectDevice = onConnectDevice,
                     onDisconnectDevice = onDisconnect,
+                    onDeleteDevice = onDeleteDevice,
                     onAddConnection = onScan,
                     onScanImage = onScanImage,
                 )
@@ -839,7 +842,8 @@ private fun SettingsRootPage(
     val connectionSummary = when {
         connection.endpoint == null || connection.phase == ConnectionPhase.IDLE ->
             stringResource(R.string.gateway_idle)
-        connection.isOnline -> stringResource(R.string.settings_device_connected)
+        connection.isOnline ->
+            stringResource(R.string.settings_device_connected_with_link, connectionLinkLabel(connection))
         else -> connection.displayName
     }
     val gatewaySummary = connection.endpoint?.baseUrl
@@ -977,6 +981,7 @@ private fun SettingsScreenPreview() {
             onScanImage = {},
             onDisconnect = {},
             onConnectDevice = {},
+            onDeleteDevice = {},
             onSelectDiscoveredGateway = {},
             onClearError = {},
             onNotificationsChange = {},

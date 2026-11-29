@@ -55,9 +55,13 @@
     <string name="settings_devices_empty_desc">扫描电脑上的配对二维码，或手动输入网关地址</string>
     <string name="settings_add_connection">添加连接</string>
     <string name="settings_add_connection_desc">扫描二维码添加新设备</string>
-    <string name="settings_device_connected_lan">已连接 · 局域网</string>
-    <string name="settings_device_connected">已连接</string>
+    <string name="settings_device_connected_with_link">已连接 · %1$s</string>
     <string name="settings_device_toggle">切换「%1$s」的连接</string>
+    <string name="settings_device_remove_desc">移除设备「%1$s」</string>
+    <string name="settings_device_remove_title">移除该设备？</string>
+    <string name="settings_device_remove_body">移除「%1$s」后，本机保存的配对令牌会被清除，需要重新扫码或输入配对码才能连上。</string>
+    <string name="settings_device_remove_confirm">移除</string>
+    <string name="settings_device_remove_cancel">取消</string>
     <string name="settings_gateway_discovery_title">局域网设备</string>
     <string name="settings_gateway_discovery_searching">正在搜索局域网内的 DSH 网关…</string>
     <string name="settings_gateway_discovery_none">局域网内暂未发现其他网关</string>
@@ -67,7 +71,7 @@
     <string name="settings_gateway_current">当前网关</string>
     <string name="settings_busy_connecting">正在连接…</string>
     <string name="settings_disconnect">断开</string>
-    <string name="settings_pair_direct_hint">配对码留空即为局域网直连</string>
+    <string name="settings_pair_direct_hint">局域网无需配对码；公网地址必须填写配对码</string>
     <string name="settings_connected_toast">已连接 %1$s</string>
     <string name="settings_connecting_toast">正在连接 %1$s…</string>
     <string name="settings_notifications_title">通知推送</string>
@@ -95,7 +99,10 @@
     <!-- dsh-gateway 连接状态 -->
     <string name="gateway_idle">未连接网关</string>
     <string name="gateway_connecting">正在连接</string>
-    <string name="gateway_connected">在线</string>
+    <string name="gateway_connected_with_link">在线 · %1$s</string>
+    <string name="gateway_link_lan">局域网</string>
+    <string name="gateway_link_direct">直连</string>
+    <string name="gateway_link_remote">远程连接</string>
     <string name="gateway_reconnecting">重连中（第 %1$d 次）</string>
     <string name="gateway_error">连接失败</string>
     <string name="gateway_reconnect">重连</string>
@@ -123,7 +130,7 @@
     <string name="gateway_question_custom_hint">请输入回复</string>
     <string name="gateway_question_hint">这个提问没有可选项，请直接输入回复</string>
     <string name="gateway_pair_url_label">网关地址</string>
-    <string name="gateway_pair_url_hint">http://192.168.1.5:7788</string>
+    <string name="gateway_pair_url_hint">192.168.1.5:7788 或 [公网 IPv6]:7789</string>
     <string name="gateway_pair_code_hint">配对码（局域网可留空）</string>
     <string name="gateway_pair_invite">扫码内容：%1$s</string>
     <string name="gateway_pair_cert_pinned">已内置证书：%1$s（无需安装到系统）</string>

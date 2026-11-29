@@ -232,8 +232,23 @@ class GatewayRuntime private constructor(context: Context) {
         repository.disconnect()
         endpointRef.value = null
     }
-    fun forget(baseUrl: String) {
-        pairing.forget(baseUrl)
+
+    /**
+     * 删除一台曾连接设备：正连着它就先断开，再清掉配对令牌、最近设备记录和重连指针。
+     *
+     * 只影响本机状态；网关侧的设备/证书撤销需要到电脑端面板操作。
+     */
+    fun forgetDevice(baseUrl: String) {
+        val normalized = GatewayEndpoint.normalizeBaseUrl(baseUrl) ?: baseUrl
+        val current = endpointRef.value
+        if (current != null &&
+            (GatewayEndpoint.normalizeBaseUrl(current.baseUrl) ?: current.baseUrl) == normalized
+        ) {
+            disconnect()
+        }
+        pairing.forget(normalized)
+        settings.forget(normalized)
+        repository.forgetEndpoint(normalized)
     }
 
     // ------------------------------------------------------ 客户端证书（公网 mTLS）

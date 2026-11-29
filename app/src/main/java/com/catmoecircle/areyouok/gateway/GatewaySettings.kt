@@ -108,6 +108,31 @@ class GatewaySettings(context: Context) {
     }
 
     /**
+     * 删除一台曾连接设备的本地记录。
+     *
+     * 只负责「最近设备」列表和「上次使用」指针；配对令牌由
+     * [com.catmoecircle.areyouok.gateway.pairing.PairingManager.forget] 清除。
+     * 地址比较走 [GatewayEndpoint.normalizeBaseUrl]，末尾斜杠等差异不会漏删。
+     */
+    fun forget(baseUrl: String) {
+        val normalized = GatewayEndpoint.normalizeBaseUrl(baseUrl) ?: baseUrl
+        val remaining = recent().filterNot {
+            (GatewayEndpoint.normalizeBaseUrl(it.baseUrl) ?: it.baseUrl) == normalized
+        }
+        val editor = prefs.edit()
+        if (remaining.isEmpty()) {
+            editor.remove(KEY_RECENT)
+        } else {
+            editor.putString(KEY_RECENT, remaining.joinToString("\n") { it.encode() })
+        }
+        val last = lastBaseUrl
+        if (last != null && (GatewayEndpoint.normalizeBaseUrl(last) ?: last) == normalized) {
+            editor.remove(KEY_LAST_URL).remove(KEY_LAST_NAME)
+        }
+        editor.apply()
+    }
+
+    /**
      * 自签证书固定表：键是主机名，值是 `指纹|DER base64`。
      *
      * 只存本 App 自己的固定信息，**不写入系统证书库**；公网网关重启后

@@ -4,6 +4,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -14,11 +15,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -36,6 +40,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import com.catmoecircle.areyouok.R
 import com.catmoecircle.areyouok.gateway.GatewaySettings
 import com.catmoecircle.areyouok.gateway.repository.ConnectionPhase
@@ -44,6 +49,8 @@ import com.catmoecircle.areyouok.gateway.transport.GatewayEndpoint
 import com.catmoecircle.areyouok.gateway.transport.GatewayTls
 import com.catmoecircle.areyouok.ui.gateway.GatewayPillButton
 import com.catmoecircle.areyouok.ui.gateway.connectionStatusText
+import com.catmoecircle.areyouok.ui.gateway.connectionLinkLabel
+import com.catmoecircle.areyouok.ui.gateway.labelRes
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.AddCircle
@@ -56,8 +63,8 @@ import top.yukonga.miuix.kmp.icon.extended.Settings
 import top.yukonga.miuix.kmp.icon.extended.Unlock
 
 /**
- * 连接子页：已连接/曾连接的设备列表 + 每行一个连接开关，底部「添加连接」唤起相机扫码，
- * 下一行「从相册选择」直接识别手机里的二维码图片。
+ * 连接子页：已连接/曾连接的设备列表 + 每行一个连接开关（点击设备行会弹出移除确认），
+ * 底部「添加连接」唤起相机扫码，下一行「从相册选择」直接识别手机里的二维码图片。
  *
  * 同一时间只保留一条网关长连接，所以开关是「单选」语义：打开某个设备会连上它，
  * 关闭当前设备会断开；已配对的设备用本地保存的 token 直接重连。
@@ -69,9 +76,13 @@ internal fun SettingsConnectionPage(
     busy: Boolean,
     onConnectDevice: (GatewaySettings.RecentGateway) -> Unit,
     onDisconnectDevice: () -> Unit,
+    onDeleteDevice: (GatewaySettings.RecentGateway) -> Unit,
     onAddConnection: () -> Unit,
     onScanImage: () -> Unit,
 ) {
+    // 移除是不可撤销的破坏性操作：点设备行先弹确认框，确认后才真正移除。
+    var pendingRemove by remember { mutableStateOf<GatewaySettings.RecentGateway?>(null) }
+
     SettingsPageScaffold(title = stringResource(R.string.settings_page_connection)) {
         SettingsGroup(title = stringResource(R.string.settings_section_connection)) {
             if (devices.isEmpty()) {
@@ -84,6 +95,7 @@ internal fun SettingsConnectionPage(
                         busy = busy,
                         onConnect = { onConnectDevice(device) },
                         onDisconnect = onDisconnectDevice,
+                        onRemove = { pendingRemove = device },
                     )
                 }
             }
@@ -104,6 +116,17 @@ internal fun SettingsConnectionPage(
                 enabled = !busy,
             )
         }
+    }
+
+    pendingRemove?.let { device ->
+        DeviceRemoveDialog(
+            deviceName = deviceDisplayName(device),
+            onDismiss = { pendingRemove = null },
+            onConfirm = {
+                pendingRemove = null
+                onDeleteDevice(device)
+            },
+        )
     }
 }
 
@@ -143,7 +166,7 @@ private fun SettingsEmptyDeviceRow() {
     }
 }
 
-/** 单个设备行：名称、状态、连接开关。 */
+/** 单个设备行：点击信息区弹出移除确认，右侧是连接开关。 */
 @Composable
 private fun SettingsDeviceRow(
     device: GatewaySettings.RecentGateway,
@@ -151,20 +174,19 @@ private fun SettingsDeviceRow(
     busy: Boolean,
     onConnect: () -> Unit,
     onDisconnect: () -> Unit,
+    onRemove: () -> Unit,
 ) {
     val colorScheme = MaterialTheme.colorScheme
     val active = isActiveDevice(connection, device.baseUrl)
     val name = deviceDisplayName(device)
     val status = when {
         active && connection.phase == ConnectionPhase.CONNECTED ->
-            if (connection.lan) {
-                stringResource(R.string.settings_device_connected_lan)
-            } else {
-                stringResource(R.string.settings_device_connected)
-            }
+            stringResource(R.string.settings_device_connected_with_link, connectionLinkLabel(connection))
 
         active -> connectionStatusText(connection)
-        else -> device.baseUrl
+        // 未连接的设备也给出来源：局域网 / 直连 / 远程连接，别让人以为全是局域网。
+        else -> device.baseUrl + " · " +
+            stringResource(GatewayEndpoint.linkKind(device.baseUrl).labelRes)
     }
     val statusColor = when {
         active && connection.phase == ConnectionPhase.CONNECTED -> colorScheme.primary
@@ -172,6 +194,7 @@ private fun SettingsDeviceRow(
         else -> colorScheme.onSurfaceVariant
     }
     val toggleLabel = stringResource(R.string.settings_device_toggle, name)
+    val removeLabel = stringResource(R.string.settings_device_remove_desc, name)
 
     Row(
         modifier = Modifier
@@ -179,32 +202,45 @@ private fun SettingsDeviceRow(
             .padding(horizontal = 20.dp, vertical = 16.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(
-            imageVector = MiuixIcons.Regular.ScreenMirroring,
-            contentDescription = null,
-            tint = if (active) colorScheme.primary else colorScheme.onSurface.copy(alpha = 0.62f),
-            modifier = Modifier.size(24.dp),
-        )
-        Spacer(Modifier.width(20.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = name,
-                color = colorScheme.onSurface,
-                fontSize = 18.sp,
-                lineHeight = 24.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+        // 信息区可点：弹出「是否移除该设备」。开关自己消费点击，不会互相触发。
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .clickable(
+                    enabled = !busy,
+                    role = Role.Button,
+                    onClickLabel = removeLabel,
+                    onClick = onRemove,
+                ),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = MiuixIcons.Regular.ScreenMirroring,
+                contentDescription = null,
+                tint = if (active) colorScheme.primary else colorScheme.onSurface.copy(alpha = 0.62f),
+                modifier = Modifier.size(24.dp),
             )
-            Spacer(Modifier.height(4.dp))
-            Text(
-                text = status,
-                color = statusColor,
-                fontSize = 15.sp,
-                lineHeight = 20.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Spacer(Modifier.width(20.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = name,
+                    color = colorScheme.onSurface,
+                    fontSize = 18.sp,
+                    lineHeight = 24.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = status,
+                    color = statusColor,
+                    fontSize = 15.sp,
+                    lineHeight = 20.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
         Spacer(Modifier.width(16.dp))
         Switch(
@@ -215,6 +251,55 @@ private fun SettingsDeviceRow(
             enabled = !busy,
             modifier = Modifier.semantics { contentDescription = toggleLabel },
         )
+    }
+}
+
+/** 移除设备确认框：说明会清掉本地配对令牌，避免误删后连不上。 */
+@Composable
+private fun DeviceRemoveDialog(
+    deviceName: String,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    val colorScheme = MaterialTheme.colorScheme
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(26.dp),
+            color = colorScheme.surface,
+            contentColor = colorScheme.onSurface,
+            shadowElevation = 24.dp,
+        ) {
+            Column(modifier = Modifier.padding(22.dp)) {
+                Text(
+                    text = stringResource(R.string.settings_device_remove_title),
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    text = stringResource(R.string.settings_device_remove_body, deviceName),
+                    color = colorScheme.onSurfaceVariant,
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp,
+                )
+                Spacer(Modifier.height(16.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text(stringResource(R.string.settings_device_remove_cancel))
+                    }
+                    TextButton(
+                        onClick = onConfirm,
+                        colors = ButtonDefaults.textButtonColors(contentColor = colorScheme.error),
+                    ) {
+                        Text(stringResource(R.string.settings_device_remove_confirm))
+                    }
+                }
+            }
+        }
     }
 }
 

@@ -33,6 +33,7 @@ import com.catmoecircle.areyouok.gateway.repository.ConnectionPhase
 import com.catmoecircle.areyouok.gateway.repository.ConnectionState
 import com.catmoecircle.areyouok.gateway.repository.SessionCompletion
 import com.catmoecircle.areyouok.ui.gateway.BubbleActivity
+import com.catmoecircle.areyouok.ui.gateway.labelRes
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -200,6 +201,7 @@ class GatewayService : Service() {
         append('|').append(state.attempt)
         append('|').append(state.error.orEmpty())
         append('|').append(state.endpoint?.baseUrl.orEmpty())
+        append('|').append(state.linkKind.name)
     }
 
     // ------------------------------------------------------------ 通知气泡 / 通知内直接回复
@@ -634,7 +636,8 @@ class GatewayService : Service() {
         val text = when {
             state.phase == ConnectionPhase.ERROR -> state.error ?: "请检查桌面端是否运行"
             state.error != null && !online -> state.error
-            state.endpoint != null -> state.endpoint.baseUrl
+            // 连接方式按地址判定（局域网 / 直连 / 远程连接），不再一律说成局域网。
+            state.endpoint != null -> state.endpoint.baseUrl + " · " + linkKindText(state)
             else -> "在侧边栏选择网关或扫码配对"
         }
         return NotificationCompat.Builder(this, GatewayChannels.CONNECTION)
@@ -660,6 +663,10 @@ class GatewayService : Service() {
             )
             .build()
     }
+
+    /** 通知栏里的连接方式文案。 */
+    private fun linkKindText(state: ConnectionState): String =
+        getString(state.linkKind.labelRes)
 
     /**
      * 通知开关在设置页变更后：按当前开关重算可见列表并重发/撤销通知。

@@ -1,5 +1,6 @@
 package com.catmoecircle.areyouok.ui.gateway
 
+import androidx.annotation.StringRes
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -48,6 +49,7 @@ import com.catmoecircle.areyouok.gateway.repository.ConnectionPhase
 import com.catmoecircle.areyouok.gateway.repository.ConnectionState
 import com.catmoecircle.areyouok.gateway.repository.SessionProject
 import com.catmoecircle.areyouok.gateway.repository.activeProjectKeys
+import com.catmoecircle.areyouok.gateway.transport.GatewayLinkKind
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.ChevronForward
@@ -217,12 +219,26 @@ fun GatewayStatusCard(
 @Composable
 fun connectionStatusText(connection: ConnectionState): String = when (connection.phase) {
     ConnectionPhase.CONNECTED ->
-        if (connection.lan) "${stringResource(R.string.gateway_connected)} · 局域网" else stringResource(R.string.gateway_connected)
+        stringResource(R.string.gateway_connected_with_link, connectionLinkLabel(connection))
     ConnectionPhase.CONNECTING -> stringResource(R.string.gateway_connecting)
     ConnectionPhase.RECONNECTING -> stringResource(R.string.gateway_reconnecting, connection.attempt)
     ConnectionPhase.ERROR -> connection.error ?: stringResource(R.string.gateway_error)
     ConnectionPhase.IDLE -> stringResource(R.string.gateway_idle)
 }
+
+/** 连接方式文案：局域网 / 直连 / 远程连接，按当前地址判定而不是网关自报状态。 */
+@Composable
+fun connectionLinkLabel(connection: ConnectionState): String =
+    stringResource(connection.linkKind.labelRes)
+
+/** [GatewayLinkKind] 对应的文案资源：设置页与通知栏共用同一套说法。 */
+@get:StringRes
+val GatewayLinkKind.labelRes: Int
+    get() = when (this) {
+        GatewayLinkKind.LAN -> R.string.gateway_link_lan
+        GatewayLinkKind.DIRECT -> R.string.gateway_link_direct
+        GatewayLinkKind.REMOTE -> R.string.gateway_link_remote
+    }
 
 /** 侧边栏展示 mDNS 发现的网关，点一下直连（局域网免 token）。 */
 @Composable

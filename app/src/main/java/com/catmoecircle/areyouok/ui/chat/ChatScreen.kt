@@ -825,6 +825,10 @@ fun ChatScreen(modifier: Modifier = Modifier) {
                         knownDevices = runtime.settings.recent()
                     }
                 },
+                onDeleteDevice = { device ->
+                    runtime.forgetDevice(device.baseUrl)
+                    knownDevices = runtime.settings.recent()
+                },
                 onSelectDiscoveredGateway = { gateway ->
                     val baseUrl = gateway.baseUrl
                     if (baseUrl == null) {
