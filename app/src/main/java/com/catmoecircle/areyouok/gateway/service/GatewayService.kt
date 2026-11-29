@@ -1028,6 +1028,20 @@ class GatewayService : Service() {
             }
         }
 
+        /**
+         * 设置页「激活气泡」：让前台服务立即按气泡格式发一条通知来激活气泡。
+         *
+         * 和 [refreshNotifications] 一样走 startService（用户在 App 前台，不受后台启动限制）；
+         * 服务没在跑时也会被拉起来，顺带把常驻气泡准备好。
+         */
+        fun activateBubble(context: Context) {
+            runCatching {
+                context.startService(
+                    Intent(context, GatewayService::class.java).setAction(ACTION_ACTIVATE_BUBBLE),
+                )
+            }
+        }
+
     }
 }
 
