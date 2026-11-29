@@ -1,6 +1,7 @@
 package com.catmoecircle.areyouok.gateway.repository
 
 import com.catmoecircle.areyouok.gateway.protocol.Message
+import com.catmoecircle.areyouok.gateway.protocol.MessageSource
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -310,5 +311,32 @@ class MessageAssemblerTest {
         assertEquals("ok", row.text)
         assertEquals("/tmp/a.png", row.toolPath)
         assertEquals("image", row.toolType)
+    }
+
+    @Test
+    fun `subagent settlement keeps its kind and stop reason`() {
+        val assembler = MessageAssembler()
+        val added = assembler.appendContext(
+            Message(
+                seq = 7,
+                role = "user",
+                text = "Background subagent toolpath-agent finished.",
+                time = 1_700_000_000_000,
+                source = MessageSource(
+                    kind = "subagent-settled",
+                    form = "notice",
+                    stopReason = "completed",
+                    senderSessionId = "child-1",
+                ),
+            ),
+            "subagent-settled",
+        )
+
+        assertTrue(added)
+        val row = assembler.snapshot().single()
+        assertEquals(ChatRole.SYSTEM, row.role)
+        assertEquals("subagent-settled", row.meta)
+        assertEquals("completed", row.stopReason)
+        assertEquals(1_700_000_000_000, row.time)
     }
 }

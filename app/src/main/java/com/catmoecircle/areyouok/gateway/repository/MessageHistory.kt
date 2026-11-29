@@ -144,6 +144,8 @@ internal fun Message.toTimelineMessages(): List<ChatMessage> {
             meta = meta,
             images = images,
             files = files,
+            // 子代理结算通知的结束原因：桌面端据此显示「已完成 / 已停止 / 失败」。
+            stopReason = if (role == ChatRole.SYSTEM) source?.stopReason else null,
         )
     }
     return messages

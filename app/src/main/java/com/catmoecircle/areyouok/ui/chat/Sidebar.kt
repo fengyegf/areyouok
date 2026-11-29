@@ -171,6 +171,8 @@ fun ModalSidebar(
     onScan: () -> Unit = {},
     /** 有待处理审批/提问的会话 id：对应会话行上显示橙色「!」标记。 */
     pendingSessionIds: Set<String> = emptySet(),
+    /** 子智能体仍在运行的根会话 id：对应会话按「运行中」展示。 */
+    runningSubagentSessionIds: Set<String> = emptySet(),
 ) {
     val colorScheme = MaterialTheme.colorScheme
     val transition = updateTransition(targetState = open, label = "sidebar")
@@ -237,6 +239,7 @@ fun ModalSidebar(
                         onOpenSettings = onOpenSettings,
                         onScan = onScan,
                         pendingSessionIds = pendingSessionIds,
+                        runningSubagentSessionIds = runningSubagentSessionIds,
                     )
                 }
             }
@@ -263,6 +266,7 @@ private fun SidebarPanel(
     onOpenSettings: () -> Unit,
     onScan: () -> Unit,
     pendingSessionIds: Set<String>,
+    runningSubagentSessionIds: Set<String>,
 ) {
     val colorScheme = MaterialTheme.colorScheme
     val panelColor = colorScheme.surface
@@ -324,6 +328,7 @@ private fun SidebarPanel(
                 onSelectSession = onSelectSession,
                 onNewSessionIn = onNewSessionInProject,
                 pendingSessionIds = pendingSessionIds,
+                subagentRunningSessionIds = runningSubagentSessionIds,
                 modifier = Modifier.weight(1f),
             )
         }

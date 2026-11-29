@@ -513,14 +513,22 @@ fun ChatScreen(modifier: Modifier = Modifier) {
         lastPanelSessionId = selectedSessionId
     }
 
-    // 团队面板打开期间每 2s 刷新一次活动数据；关闭 / 切会话 / 未连接即停。
+    // 团队面板或侧边栏打开期间每 2s 刷新一次活动数据；关闭 / 切会话 / 未连接即停。
+    // 侧边栏需要它来判断「主会话 turn 已结束、但子智能体还在跑」的会话仍应显示运行中。
     // 切会话、断开连接时的清空由 repository 负责，这里只驱动轮询。
-    LaunchedEffect(teamPanelOpen, connection.isOnline, selectedSessionId) {
-        if (!teamPanelOpen || !connection.isOnline || selectedSessionId == null) return@LaunchedEffect
+    LaunchedEffect(teamPanelOpen, sidebarOpen, connection.isOnline, selectedSessionId) {
+        if ((!teamPanelOpen && !sidebarOpen) || !connection.isOnline || selectedSessionId == null) {
+            return@LaunchedEffect
+        }
         while (true) {
             repository.refreshTeamActivity()
             delay(2_000)
         }
+    }
+
+    // 子智能体仍在运行的会话 id：主会话 turn 结束后侧边栏据此继续显示「运行中」。
+    val runningSubagentSessionIds = remember(teamActivity) {
+        teamActivity?.runningSubagentRootSessionId?.let(::setOf) ?: emptySet()
     }
 
     // 子智能体只读预览打开期间每 2s 刷新（失败保留旧消息，错误文案显示在预览页底部）。
@@ -609,6 +617,7 @@ fun ChatScreen(modifier: Modifier = Modifier) {
             onDismissTeamPanel = { teamPanelOpen = false },
             teamActivity = teamActivity,
             teamActivityUnsupported = teamActivityUnsupported,
+            runningSubagentSessionIds = runningSubagentSessionIds,
             subagentPreview = subagentPreview,
             onOpenSubagent = { agent ->
                 // 没有父会话时无法寻址（repository 会忽略）：别先把面板收起来，
@@ -903,6 +912,8 @@ fun ChatScreenContent(
     teamActivity: TeamActivity? = null,
     /** 当前网关没有 activity 端点（旧 dsh-gateway）：面板显示降级提示。 */
     teamActivityUnsupported: Boolean = false,
+    /** 子智能体仍在运行的会话 id：侧边栏对应会话按「运行中」展示。 */
+    runningSubagentSessionIds: Set<String> = emptySet(),
     /** 子智能体只读预览；非空时整页盖住聊天（返回后回到团队面板）。 */
     subagentPreview: SubagentPreview? = null,
     /** 点子智能体行：打开它的只读对话。 */
@@ -1332,6 +1343,7 @@ fun ChatScreenContent(
             onOpenSettings = onOpenSettings,
             onScan = onOpenScanner,
             pendingSessionIds = pendingSessionIds,
+            runningSubagentSessionIds = runningSubagentSessionIds,
         )
 
         // 右侧团队协作面板：与左侧边栏互斥；点遮罩 / 返回键 / 关闭按钮收起。

@@ -26,6 +26,19 @@ data class SessionProject(
     val path: String?
         get() = workspace?.displayPath
 
+    /**
+     * 分组里是否有「任务」：运行中、等待用户输入、有待处理的审批/提问，
+     * 或会话下还有子智能体在跑（主会话 turn 结束后子代理仍在工作的场景）。
+     *
+     * 侧边栏默认全部收起，进入 App 打开侧边栏时只自动展开命中的分组。
+     */
+    fun hasActiveTask(
+        pendingSessionIds: Set<String> = emptySet(),
+        subagentRunningSessionIds: Set<String> = emptySet(),
+    ): Boolean = sessions.any {
+        it.running || it.pendingInput || it.id in pendingSessionIds || it.id in subagentRunningSessionIds
+    }
+
     companion object {
         const val ORPHAN_KEY = "__orphan__"
 
@@ -128,3 +141,17 @@ object SessionProjectGrouping {
     private fun Workspace.pathRoot(): String? =
         (displayPath ?: cwd)?.trimEnd('/', '\\')?.takeIf { it.isNotEmpty() }
 }
+
+/**
+ * 首次打开侧边栏时需要自动展开的分组 key：只包含「有任务」的分组。
+ *
+ * 侧边栏默认全部收起，只把 [SessionProject.hasActiveTask] 命中的分组展开，
+ * 其余分组保持收起。纯函数便于 JVM 单测。
+ */
+fun activeProjectKeys(
+    projects: List<SessionProject>,
+    pendingSessionIds: Set<String> = emptySet(),
+    subagentRunningSessionIds: Set<String> = emptySet(),
+): Set<String> = projects
+    .filter { it.hasActiveTask(pendingSessionIds, subagentRunningSessionIds) }
+    .mapTo(LinkedHashSet()) { it.key }

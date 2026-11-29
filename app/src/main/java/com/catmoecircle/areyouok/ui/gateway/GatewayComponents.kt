@@ -47,6 +47,7 @@ import com.catmoecircle.areyouok.gateway.protocol.SessionSummary
 import com.catmoecircle.areyouok.gateway.repository.ConnectionPhase
 import com.catmoecircle.areyouok.gateway.repository.ConnectionState
 import com.catmoecircle.areyouok.gateway.repository.SessionProject
+import com.catmoecircle.areyouok.gateway.repository.activeProjectKeys
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.ChevronForward
@@ -350,9 +351,12 @@ private fun SessionRow(
     modifier: Modifier = Modifier,
     /** 该会话里有待处理的审批/提问：标题右侧显示橙色「!」，点进会话才会在底部看到事件。 */
     hasPending: Boolean = false,
+    /** 主会话 turn 已结束、但它派出的子智能体还在跑：同样按「运行中」展示。 */
+    hasRunningSubagent: Boolean = false,
 ) {
     val colorScheme = MaterialTheme.colorScheme
     val shape = RoundedCornerShape(12.dp)
+    val running = session.running || hasRunningSubagent
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -368,7 +372,7 @@ private fun SessionRow(
                 .clip(CircleShape)
                 .background(
                     when {
-                        session.running -> Color(0xFF34C759)
+                        running -> Color(0xFF34C759)
                         session.pendingInput -> Color(0xFFFF9F0A)
                         else -> colorScheme.outline.copy(alpha = 0.5f)
                     },
@@ -385,7 +389,7 @@ private fun SessionRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (session.running) {
+            if (running) {
                 Text(
                     text = stringResource(R.string.gateway_running),
                     color = colorScheme.onSurfaceVariant,
@@ -482,10 +486,11 @@ private val StringSetSaver = listSaver<Set<String>, String>(
  * 点右侧铅笔图标会在该项目里新建会话（网关 `session/create {workspaceId}`）；
  * 点行本身只展开 / 收起二级会话列表。
  *
- * 展开状态：默认全部展开，选中会话所在项目自动展开；用户手动收起后不再自动展开，
+ * 展开状态：默认全部收起，只自动展开「有任务」的分组（运行中 / 等待输入 / 待审批提问）；
+ * 任务结束后不自动收起（避免列表在用户眼前跳动），用户手动收起后不再自动展开，
  * 直到用户再次点开（避免会话列表刷新时反复弹开）。
  * 展开 / 收起结果用 [rememberSaveable] 保存：侧边栏关闭时面板会离开组合，
- * 靠外层 `SaveableStateHolder` 恢复，关掉再打开不会被重置成「全部展开」。
+ * 靠外层 `SaveableStateHolder` 恢复，关掉再打开不会被重置成「全部收起」。
  *
  * 二级会话默认先露 [SESSION_PREVIEW_LIMIT] 条：超过时折叠成一行「展开其余 N 个对话」，
  * 点开后全部展开、末尾给一行「收起」。哪些分组被点开过同样用 [rememberSaveable] +
@@ -500,16 +505,17 @@ fun GatewayProjectList(
     modifier: Modifier = Modifier,
     /** 有待处理审批/提问的会话 id：会话行显示橙色「!」。 */
     pendingSessionIds: Set<String> = emptySet(),
+    /** 主会话 turn 已结束、但子智能体还在跑的会话 id：按「运行中」展示并自动展开分组。 */
+    subagentRunningSessionIds: Set<String> = emptySet(),
 ) {
     val colorScheme = MaterialTheme.colorScheme
-    // 默认全部项目展开（二级会话直接可见）；用户收起后保持收起，直到再次点开。
+    // 默认全部收起；只有「有任务」的分组会自动展开，用户收起后保持收起，直到再次点开。
     var expandedKeys by rememberSaveable(stateSaver = StringSetSaver) {
         mutableStateOf(emptySet<String>())
     }
     var collapsedByUser by rememberSaveable(stateSaver = StringSetSaver) {
         mutableStateOf(emptySet<String>())
     }
-    var initialized by rememberSaveable { mutableStateOf(false) }
     // 已经点过「展开其余 N 个对话」的分组：元素是 [SessionProject.key]。
     var sessionsExpandedAllKeys by rememberSaveable(stateSaver = StringSetSaver) {
         mutableStateOf(emptySet<String>())
@@ -519,22 +525,14 @@ fun GatewayProjectList(
         mutableStateOf(emptySet<String>())
     }
 
-    LaunchedEffect(projects) {
-        if (!initialized && projects.isNotEmpty()) {
-            expandedKeys = projects.map { it.key }.toSet()
-            initialized = true
-        }
+    // 打开侧边栏时只展开「有任务」的分组：运行中 / 等待输入 / 待审批提问。
+    // 只增不减，且不覆盖用户手动收起过的分组，避免任务结束时列表突然塌陷或反复弹开。
+    val activeKeys = activeProjectKeys(projects, pendingSessionIds, subagentRunningSessionIds)
+    LaunchedEffect(activeKeys) {
+        expandedKeys = expandedKeys + (activeKeys - collapsedByUser)
     }
 
-    LaunchedEffect(projects, selectedSessionId) {
-        if (selectedSessionId == null) return@LaunchedEffect
-        val owner = projects.firstOrNull { project ->
-            project.sessions.any { it.id == selectedSessionId }
-        } ?: return@LaunchedEffect
-        if (owner.key !in collapsedByUser) expandedKeys = expandedKeys + owner.key
-    }
-
-    // 选中的会话排在第 5 条及之后时，它默认被折叠行藏着：自动展开该分组，
+    // 选中的会话排在第 5 条及之后时，它默认被折叠行藏着：自动展开该分组的会话列表，
     // 否则点进来（或新建后）选中的是「看不见的那一条」。用户手动收起过的分组不再自动展开。
     LaunchedEffect(projects, selectedSessionId) {
         if (selectedSessionId == null) return@LaunchedEffect
@@ -601,6 +599,7 @@ fun GatewayProjectList(
                     onClick = { onSelectSession(session.id) },
                     modifier = Modifier.padding(start = if (isChats) 8.dp else 14.dp),
                     hasPending = session.id in pendingSessionIds,
+                    hasRunningSubagent = session.id in subagentRunningSessionIds,
                 )
             }
             if (hiddenCount > 0) {

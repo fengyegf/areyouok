@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
@@ -62,6 +63,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
@@ -88,15 +90,28 @@ import com.catmoecircle.areyouok.ui.settings.WorkStepFoldedReplies
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.ChevronForward
+import top.yukonga.miuix.kmp.icon.extended.Community
+import top.yukonga.miuix.kmp.icon.extended.Contacts
+import top.yukonga.miuix.kmp.icon.extended.Send
 
 private val UserBubbleShape = RoundedCornerShape(18.dp, 18.dp, 6.dp, 18.dp)
 private val ToolCardShape = RoundedCornerShape(10.dp)
 private val ThinkingShape = RoundedCornerShape(9.dp)
 private val GroupShape = RoundedCornerShape(12.dp)
+private val TriggerShape = RoundedCornerShape(14.dp)
 private val prettyJson = Json { prettyPrint = true }
+
+/** turn-trigger 卡片展开后的正文高度上限（对齐桌面端的 240px，卡片内部滚动）。 */
+private val TriggerBodyMaxHeight = 240.dp
+
+/** 通知卡片右上角的时间（`HH:mm`，跟随系统时区）。 */
+private val triggerClockFormatter = DateTimeFormatter.ofPattern("HH:mm")
 
 /** 列表底部为输入区留出的空间（磨砂栏 + 展开态操作行 + 手势条）。 */
 private val ComposerClearance = 168.dp
@@ -115,8 +130,9 @@ private val ScrollToBottomClearance = 104.dp
  *   运行中分组标题显示实时活动（「正在运行命令 · git status」），结束后显示完成摘要
  *   （「已读取文件、执行了命令」）；分组默认收起，点按展开；
  * - 「详细」档运行中逐条展示、结束后折叠，「完全展开」档不分组；
- * - system：系统通知（后台任务完成、子代理结算、团队消息等）折叠灰字行，
- *   点按展开——它永远不会画成用户自己的话；
+ * - system：系统通知。子代理结算 / 代理消息 / 团队消息画成桌面端那种可折叠的
+ *   turn-trigger 卡片（「子智能体已完成任务 · 14:57」，展开看通知原文）；
+ *   其它来源仍是折叠灰字行——它永远不会画成用户自己的话；
  * - 顶部还有更早历史时（[hasOlder]）滚到顶自动加载上一页，并保持阅读位置。
  *
  * 收起时机与保留哪些回复见 [WorkStepCollapseTiming] / [WorkStepFoldedReplies]。
@@ -502,7 +518,10 @@ private fun MessageRow(
             onTranslate = onTranslate,
         )
         ChatRole.TOOL -> ToolStepRow(message, workStepDisplay, live)
-        ChatRole.SYSTEM -> SystemLine(message)
+        ChatRole.SYSTEM -> {
+            val trigger = turnTriggerOf(message.meta, message.stopReason)
+            if (trigger != null) TurnTriggerCard(message, trigger) else SystemLine(message)
+        }
         ChatRole.QUESTION -> AnsweredQuestionCard(message)
     }
 }
@@ -1333,4 +1352,111 @@ private fun SystemLine(message: ChatMessage) {
                 .padding(horizontal = 10.dp, vertical = 5.dp),
         )
     }
+}
+
+/**
+ * 机器通知卡片（对齐桌面端 `TurnTriggerNodeView`）：子代理结算 / 代理间消息 / 团队消息。
+ *
+ * 收起时是一行「图标 + 标题 + 时间」；展开后显示说明与通知原文，
+ * 正文限高、卡片内滚动（对齐桌面端的 240px）。它代表「这条通知开启了这一轮」，
+ * 所以永远不用用户气泡样式，也不会被折进工作步骤分组（SYSTEM 是分组边界）。
+ */
+@Composable
+private fun TurnTriggerCard(message: ChatMessage, trigger: TurnTrigger) {
+    val colorScheme = MaterialTheme.colorScheme
+    var expanded by rememberSaveable(message.id, key = "trigger#${message.id}") {
+        mutableStateOf(false)
+    }
+    val title = stringResource(triggerTitleRes(trigger.title))
+    val actionLabel = stringResource(
+        if (expanded) R.string.turn_trigger_collapse else R.string.turn_trigger_expand,
+    )
+    val time = remember(message.time) { message.time?.takeIf { it > 0 }?.let(::triggerClock) }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(TriggerShape)
+            .background(colorScheme.surfaceVariant.copy(alpha = 0.35f))
+            .border(1.dp, colorScheme.outline.copy(alpha = 0.18f), TriggerShape),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClickLabel = actionLabel, role = Role.Button) { expanded = !expanded }
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = triggerIcon(trigger.source),
+                contentDescription = null,
+                tint = colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(15.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = title,
+                color = colorScheme.onSurfaceVariant,
+                fontSize = 13.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (time != null) {
+                Text(
+                    text = time,
+                    color = colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                    fontSize = 11.sp,
+                )
+            }
+        }
+        if (expanded) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    // 与标题文字左对齐（图标 15dp + 间距 8dp）。
+                    .padding(start = 35.dp, end = 12.dp, bottom = 12.dp)
+                    .heightIn(max = TriggerBodyMaxHeight)
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                Text(
+                    text = stringResource(R.string.turn_trigger_explanation),
+                    color = colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp,
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = message.text,
+                    color = colorScheme.onSurfaceVariant,
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp,
+                )
+            }
+        }
+    }
+}
+
+/** 通知触发时间的 `HH:mm`（跟随系统时区；没有时间就不显示）。 */
+private fun triggerClock(time: Long): String =
+    Instant.ofEpochMilli(time)
+        .atZone(ZoneId.systemDefault())
+        .format(triggerClockFormatter)
+
+/** 通知来源对应的图标（对齐桌面端：子代理=人、代理消息=发送、团队=社区）。 */
+private fun triggerIcon(source: TriggerSource): ImageVector = when (source) {
+    TriggerSource.SUBAGENT -> MiuixIcons.Regular.Contacts
+    TriggerSource.AGENT -> MiuixIcons.Regular.Send
+    TriggerSource.TEAM -> MiuixIcons.Regular.Community
+}
+
+@StringRes
+private fun triggerTitleRes(title: TriggerTitle): Int = when (title) {
+    TriggerTitle.SUBAGENT_PENDING -> R.string.turn_trigger_subagent
+    TriggerTitle.SUBAGENT_COMPLETED -> R.string.turn_trigger_subagent_completed
+    TriggerTitle.SUBAGENT_ABORTED -> R.string.turn_trigger_subagent_aborted
+    TriggerTitle.SUBAGENT_ERROR -> R.string.turn_trigger_subagent_error
+    TriggerTitle.SUBAGENT_MAX_TOKENS -> R.string.turn_trigger_subagent_max_tokens
+    TriggerTitle.SUBAGENT_REFUSAL -> R.string.turn_trigger_subagent_refusal
+    TriggerTitle.AGENT_MESSAGE -> R.string.turn_trigger_agent
+    TriggerTitle.TEAM_MESSAGE -> R.string.turn_trigger_team
 }

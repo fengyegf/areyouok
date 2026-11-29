@@ -378,6 +378,9 @@ class MessageAssembler {
     /**
      * 系统通知（DSH 的 `user/message` 但 `source.kind` 不是 `user`：后台任务完成、
      * 子代理结算、团队消息…）。按 seq 去重，作为 [ChatRole.SYSTEM] 追加，绝不进用户气泡。
+     *
+     * [meta] 是来源 kind、[Message.source].stopReason 是子代理结算的结束原因：
+     * 时间线据此把通知画成桌面端那样的 turn-trigger 卡片。
      */
     fun appendContext(message: Message, meta: String?): Boolean {
         val seq = message.seq
@@ -396,6 +399,7 @@ class MessageAssembler {
             seq = seq,
             time = message.time,
             meta = meta,
+            stopReason = message.source?.stopReason,
         )
         return true
     }

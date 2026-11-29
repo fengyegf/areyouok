@@ -252,4 +252,27 @@ class MessageHistoryTest {
         assertNull(row.toolType)
         assertFalse(row.text.contains("<content>"))
     }
+
+    @Test
+    fun `history subagent settlement keeps its kind and stop reason`() {
+        val rows = listOf(
+            Message(
+                seq = 11,
+                role = "user",
+                text = "Background subagent toolpath-agent finished.",
+                time = 1_700_000_000_000,
+                source = MessageSource(
+                    kind = "subagent-settled",
+                    form = "notice",
+                    stopReason = "completed",
+                    senderSessionId = "child-1",
+                ),
+            ),
+        ).toHistoryChatMessages()
+
+        val row = rows.single()
+        assertEquals(ChatRole.SYSTEM, row.role)
+        assertEquals("subagent-settled", row.meta)
+        assertEquals("completed", row.stopReason)
+    }
 }

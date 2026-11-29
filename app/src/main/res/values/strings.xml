@@ -245,6 +245,19 @@
     <string name="work_step_done_shared_prefix">已</string>
     <string name="work_step_live_detail_separator">" · "</string>
 
+    <!-- 机器通知卡片（对齐桌面端 turn-trigger）：子代理结算 / 代理消息 / 团队消息 -->
+    <string name="turn_trigger_subagent">子任务状态更新</string>
+    <string name="turn_trigger_subagent_completed">子智能体已完成任务</string>
+    <string name="turn_trigger_subagent_aborted">子智能体任务已停止</string>
+    <string name="turn_trigger_subagent_error">子智能体执行失败</string>
+    <string name="turn_trigger_subagent_max_tokens">子智能体已达 token 上限</string>
+    <string name="turn_trigger_subagent_refusal">子智能体拒绝执行</string>
+    <string name="turn_trigger_agent">收到任务消息</string>
+    <string name="turn_trigger_team">收到团队消息</string>
+    <string name="turn_trigger_explanation">这条通知触发了本轮回复。</string>
+    <string name="turn_trigger_expand">展开通知</string>
+    <string name="turn_trigger_collapse">收起通知</string>
+
     <string name="gateway_history_loading">加载更早的消息…</string>
     <string name="gateway_history_load">加载更早的消息</string>
     <string name="chat_scroll_to_bottom">回到底部</string>

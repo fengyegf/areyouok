@@ -220,4 +220,66 @@ class ProjectGroupingTest {
         assertEquals(emptyList<String>(), projects[0].sessions.map { it.id })
         assertEquals(listOf("s-deep"), projects[1].sessions.map { it.id })
     }
+
+    @Test
+    fun `active groups only include running waiting or pending sessions`() {
+        // 侧边栏默认全部收起，只自动展开「有任务」的分组。
+        val workspaces = listOf(
+            Workspace(
+                workspaceId = "w-running",
+                title = "running",
+                path = "E:/running",
+                sessionIds = listOf("s-idle", "s-running"),
+            ),
+            Workspace(
+                workspaceId = "w-idle",
+                title = "idle",
+                path = "E:/idle",
+                sessionIds = listOf("s-idle-2"),
+            ),
+            Workspace(
+                workspaceId = "w-waiting",
+                title = "waiting",
+                path = "E:/waiting",
+                sessionIds = listOf("s-waiting"),
+            ),
+        )
+        val sessions = listOf(
+            SessionSummary(id = "s-idle", workspaceId = "w-running"),
+            SessionSummary(id = "s-running", workspaceId = "w-running", running = true),
+            SessionSummary(id = "s-idle-2", workspaceId = "w-idle"),
+            SessionSummary(id = "s-waiting", workspaceId = "w-waiting", pendingInput = true),
+        )
+        val projects = SessionProjectGrouping.group(workspaces, sessions)
+
+        // running / pendingInput 直接算有任务。
+        assertEquals(setOf("w-running", "w-waiting"), activeProjectKeys(projects))
+        // 待处理审批/提问（pendingSessionIds）同样算有任务。
+        assertEquals(
+            setOf("w-running", "w-idle", "w-waiting"),
+            activeProjectKeys(projects, pendingSessionIds = setOf("s-idle-2")),
+        )
+        // 主会话 turn 已结束，但子智能体还在跑：仍算有任务（侧边栏继续显示运行中 / 自动展开）。
+        // w-idle 里没有 running/pending 会话，只有子代理还在跑 → 也算有任务。
+        assertEquals(
+            setOf("w-running", "w-idle", "w-waiting"),
+            activeProjectKeys(
+                projects,
+                subagentRunningSessionIds = setOf("s-idle-2"),
+            ),
+        )
+        // 没有会话或没有任务时全部收起。
+        assertEquals(emptySet<String>(), activeProjectKeys(emptyList()))
+        assertEquals(
+            emptySet<String>(),
+            activeProjectKeys(
+                listOf(
+                    SessionProject(
+                        workspace = Workspace(workspaceId = "w-empty", title = "empty"),
+                        sessions = emptyList(),
+                    ),
+                ),
+            ),
+        )
+    }
 }
