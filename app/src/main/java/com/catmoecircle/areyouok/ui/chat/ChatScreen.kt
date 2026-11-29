@@ -690,8 +690,8 @@ fun ChatScreen(modifier: Modifier = Modifier) {
             translationEnabled = translationEnabled,
             translations = translations,
             onTranslate = { message ->
-                // 只翻已落定的思考消息：流式中先显示原文，落定后 ThinkingRow 会再触发一次。
-                if (message.role == ChatRole.THINKING && !message.streaming && message.text.isNotBlank()) {
+                // 流式中也翻：repository 按段落去重，已写完的段落先翻，边思考边出译文。
+                if (message.role == ChatRole.THINKING && message.text.isNotBlank()) {
                     scope.launch {
                         repository.translateThinking(
                             messageId = message.id,
@@ -700,6 +700,22 @@ fun ChatScreen(modifier: Modifier = Modifier) {
                             targetLanguage = translationTarget.ifBlank {
                                 GatewaySettings.DEFAULT_TRANSLATION_TARGET
                             },
+                            streaming = message.streaming,
+                        )
+                    }
+                }
+            },
+            onRetryTranslate = { message ->
+                if (message.role == ChatRole.THINKING && message.text.isNotBlank()) {
+                    scope.launch {
+                        repository.retryThinkingTranslation(
+                            messageId = message.id,
+                            text = message.text,
+                            provider = translationProvider,
+                            targetLanguage = translationTarget.ifBlank {
+                                GatewaySettings.DEFAULT_TRANSLATION_TARGET
+                            },
+                            streaming = message.streaming,
                         )
                     }
                 }
@@ -943,6 +959,8 @@ fun ChatScreenContent(
     translations: Map<String, ThinkingTranslation> = emptyMap(),
     /** 请求翻译（展开 / 点重试）；默认空实现，旧调用方行为不变。 */
     onTranslate: (ChatMessage) -> Unit = {},
+    /** 翻译失败后重试：从没译完的段落继续；默认与 [onTranslate] 相同。 */
+    onRetryTranslate: (ChatMessage) -> Unit = onTranslate,
     /** 翻译服务当前值（设置页展示）。 */
     translationProvider: String = GatewaySettings.DEFAULT_TRANSLATION_PROVIDER,
     /** 目标语言；空串表示跟随应用（中文）。 */
@@ -1112,6 +1130,7 @@ fun ChatScreenContent(
                 translationEnabled = translationEnabled,
                 translations = translations,
                 onTranslate = onTranslate,
+                onRetryTranslate = onRetryTranslate,
                 running = state.running,
                 hasOlder = state.hasOlderMessages,
                 loadingOlder = state.loadingOlderMessages,
@@ -1367,6 +1386,7 @@ fun ChatScreenContent(
                 translationEnabled = translationEnabled,
                 translations = translations,
                 onTranslate = onTranslate,
+                onRetryTranslate = onRetryTranslate,
                 imageFetcher = imageFetcher,
             )
         }

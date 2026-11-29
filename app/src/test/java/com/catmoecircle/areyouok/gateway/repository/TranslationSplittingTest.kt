@@ -5,82 +5,101 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** 思考链分段纯函数：段落边界 / 上限 / 代理对 / 空段。 */
+/** 思考链分段纯函数：段落边界 / 上限 / 代理对 / 空段 / 流式未完成尾段。 */
 class TranslationSplittingTest {
 
+    private fun texts(
+        text: String,
+        running: Boolean = false,
+        maxChars: Int = DEFAULT_TRANSLATION_MAX_CHARS,
+    ): List<String> = reasoningFragments(text, running = running, maxChars = maxChars).map { it.text }
+
     @Test
-    fun `blank text yields no chunks`() {
-        assertTrue(splitForTranslation("").isEmpty())
-        assertTrue(splitForTranslation("   \n\n  \n ").isEmpty())
+    fun `blank text yields no fragments`() {
+        assertTrue(reasoningFragments("", running = false).isEmpty())
+        assertTrue(reasoningFragments("   \n\n  \n ", running = false).isEmpty())
     }
 
     @Test
-    fun `short text stays a single chunk`() {
-        assertEquals(listOf("hello world"), splitForTranslation("hello world", 100))
-        assertEquals(listOf("第一段"), splitForTranslation("  第一段 \n", 100))
+    fun `short text stays a single complete fragment`() {
+        val fragments = reasoningFragments("hello world", running = false, maxChars = 100)
+        assertEquals(listOf("hello world"), fragments.map { it.text })
+        assertTrue(fragments.single().complete)
     }
 
     @Test
-    fun `paragraphs stay separate when the limit is tight`() {
-        val text = "aaaa\n\nbbbb\n\ncccc"
-        assertEquals(listOf("aaaa", "bbbb", "cccc"), splitForTranslation(text, 5))
+    fun `a settled paragraph is returned even while thinking is still running`() {
+        // 第一段写完（后面有空行）就能翻；尾段还在写，标成未完成。
+        val fragments = reasoningFragments("第一段\n\n第二段还在", running = true)
+        assertEquals(listOf("第一段", "第二段还在"), fragments.map { it.text })
+        assertTrue(fragments[0].complete)
+        assertFalse(fragments[1].complete)
+        assertEquals("\n\n", fragments[0].suffix)
     }
 
     @Test
-    fun `short paragraphs merge while they fit`() {
-        val text = "aaaa\n\nbbbb\n\ncccc"
-        // "aaaa\n\nbbbb" 正好 10 个码元放得下；再拼 cccc 就 16 > 10。
-        assertEquals(listOf("aaaa\n\nbbbb", "cccc"), splitForTranslation(text, 10))
+    fun `text joins back to the original through text plus suffix`() {
+        val text = "第一段\n\n第二段\n\n\n第三段"
+        val fragments = reasoningFragments(text, running = false)
+        assertEquals(text, fragments.joinToString("") { it.text + it.suffix })
+    }
+
+    @Test
+    fun `windows newlines are normalized`() {
+        assertEquals(
+            listOf("a", "b"),
+            reasoningFragments("a\r\n\r\nb", running = false).map { it.text },
+        )
+    }
+
+    @Test
+    fun `every fragment is non blank even with runs of empty lines`() {
+        val fragments = reasoningFragments("\n\n  \n\n第一段\n\n\n\n第二段\n\n", running = false, maxChars = 6)
+        assertEquals(listOf("第一段", "第二段"), fragments.map { it.text })
     }
 
     @Test
     fun `overlong paragraph is split without losing content`() {
         val paragraph = (1..40).joinToString(" ") { "word$it" }
-        val chunks = splitForTranslation(paragraph, 30)
-        assertTrue("chunks=$chunks", chunks.size > 1)
-        chunks.forEach { chunk ->
-            assertTrue("chunk too long: ${chunk.length}", chunk.length <= 30)
+        val fragments = reasoningFragments(paragraph, running = false, maxChars = 30)
+        assertTrue("fragments=$fragments", fragments.size > 1)
+        fragments.forEach { fragment ->
+            assertTrue("piece too long: ${fragment.text.length}", fragment.text.length <= 30)
         }
-        // 分段只丢空白：把空白归一化后应与原文完全一致。
-        assertEquals(
-            paragraph.filterNot { it.isWhitespace() },
-            chunks.joinToString("").filterNot { it.isWhitespace() },
-        )
+        assertEquals(paragraph, fragments.joinToString("") { it.text + it.suffix })
     }
 
     @Test
     fun `unbroken text is hard split at the limit`() {
-        val chunks = splitForTranslation("a".repeat(25), 10)
-        assertEquals(listOf("a".repeat(10), "a".repeat(10), "a".repeat(5)), chunks)
+        val fragments = reasoningFragments("a".repeat(25), running = false, maxChars = 10)
+        assertEquals(listOf("a".repeat(10), "a".repeat(10), "a".repeat(5)), fragments.map { it.text })
     }
 
     @Test
     fun `surrogate pairs are never split`() {
         // 每个 emoji 占 2 个 UTF-16 码元；上限取奇数，逼边界落在代理对中间。
         val text = "😀".repeat(10)
-        val chunks = splitForTranslation(text, 3)
-        assertTrue("chunks=$chunks", chunks.size > 1)
-        for (chunk in chunks) {
-            assertFalse("leading low surrogate: $chunk", chunk[0] in '\uDC00'..'\uDFFF')
-            assertFalse("trailing high surrogate: $chunk", chunk.last() in '\uD800'..'\uDBFF')
+        val fragments = reasoningFragments(text, running = false, maxChars = 3)
+        assertTrue("fragments=$fragments", fragments.size > 1)
+        for (fragment in fragments) {
+            assertFalse("leading low surrogate", fragment.text[0] in '\uDC00'..'\uDFFF')
+            assertFalse("trailing high surrogate", fragment.text.last() in '\uD800'..'\uDBFF')
         }
-        assertEquals(text, chunks.joinToString(""))
+        assertEquals(text, fragments.joinToString("") { it.text + it.suffix })
     }
 
     @Test
     fun `limit below a surrogate pair keeps the pair together`() {
-        assertEquals(listOf("😀"), splitForTranslation("😀", 1))
+        assertEquals(listOf("😀"), reasoningFragments("😀", running = false, maxChars = 1).map { it.text })
     }
 
     @Test
-    fun `windows newlines are normalized before splitting`() {
-        assertEquals(listOf("a", "b"), splitForTranslation("a\r\n\r\nb", 2))
-    }
-
-    @Test
-    fun `every chunk is non blank`() {
-        val chunks = splitForTranslation("\n\n  \n\n第一段\n\n\n\n第二段\n\n", 6)
-        assertEquals(listOf("第一段", "第二段"), chunks)
-        assertTrue(chunks.none { it.isBlank() })
+    fun `paragraph count only grows when a blank line appears`() {
+        // UI 用它决定「要不要再请求一次翻译」：同一段里逐字增长不能变。
+        assertEquals(0, translationParagraphCount("第一段还在写"))
+        assertEquals(0, translationParagraphCount("第一段还在写，又多几个字"))
+        assertEquals(1, translationParagraphCount("第一段\n\n第二段"))
+        assertEquals(2, translationParagraphCount("第一段\n\n第二段\n\n第三段"))
+        assertEquals(2, translationParagraphCount("a\r\n\r\nb\r\n\r\nc"))
     }
 }

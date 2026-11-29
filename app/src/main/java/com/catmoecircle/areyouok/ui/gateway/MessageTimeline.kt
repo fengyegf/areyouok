@@ -83,6 +83,7 @@ import com.catmoecircle.areyouok.gateway.repository.ChatMessage
 import com.catmoecircle.areyouok.gateway.repository.ChatRole
 import com.catmoecircle.areyouok.gateway.repository.ThinkingTranslation
 import com.catmoecircle.areyouok.gateway.repository.toolPathFileName
+import com.catmoecircle.areyouok.gateway.repository.translationParagraphCount
 import com.catmoecircle.areyouok.ui.gateway.markdown.MarkdownText
 import com.catmoecircle.areyouok.ui.settings.WorkStepCollapseTiming
 import com.catmoecircle.areyouok.ui.settings.WorkStepDisplay
@@ -149,6 +150,8 @@ fun MessageTimeline(
     translations: Map<String, ThinkingTranslation> = emptyMap(),
     /** 请求翻译（展开或点「重试」时触发）；默认空实现，旧调用方行为不变。 */
     onTranslate: (ChatMessage) -> Unit = {},
+    /** 翻译失败后重试：清掉失败标记，从没译完的段落继续；默认与 [onTranslate] 相同。 */
+    onRetryTranslate: (ChatMessage) -> Unit = onTranslate,
     running: Boolean = false,
     hasOlder: Boolean = false,
     loadingOlder: Boolean = false,
@@ -313,6 +316,7 @@ fun MessageTimeline(
                             translationEnabled = translationEnabled,
                             translations = translations,
                             onTranslate = onTranslate,
+                            onRetryTranslate = onRetryTranslate,
                         )
                         is TimelineEntry.WorkGroup -> WorkGroupCard(
                             group = entry,
@@ -320,6 +324,7 @@ fun MessageTimeline(
                             translationEnabled = translationEnabled,
                             translations = translations,
                             onTranslate = onTranslate,
+                            onRetryTranslate = onRetryTranslate,
                         )
                     }
                 }
@@ -506,6 +511,7 @@ private fun MessageRow(
     translationEnabled: Boolean,
     translations: Map<String, ThinkingTranslation>,
     onTranslate: (ChatMessage) -> Unit,
+    onRetryTranslate: (ChatMessage) -> Unit,
 ) {
     when (message.role) {
         ChatRole.USER -> UserBubble(message)
@@ -516,6 +522,7 @@ private fun MessageRow(
             translationEnabled = translationEnabled,
             translation = translations[message.id],
             onTranslate = onTranslate,
+            onRetryTranslate = onRetryTranslate,
         )
         ChatRole.TOOL -> ToolStepRow(message, workStepDisplay, live)
         ChatRole.SYSTEM -> {
@@ -585,8 +592,9 @@ private fun AssistantBubble(message: ChatMessage) {
  * 思考链折叠行：默认收起，档位决定折叠态露出多少（简洁无摘要、标准起露出首行），
  * 点开看完整思考过程。与正文严格分开，避免「思考内容」混进汇报里。
  *
- * 打开翻译开关后，展开即自动翻译，正文上方只有一个「查看原文 / 查看译文」入口 +
- * 翻译状态（翻译中 / 失败重试）。折叠摘要（hint）永远是原文首行：
+ * 打开翻译开关后，展开即自动翻译，**不等整段思考结束**：每写完一段就翻一段，
+ * 正文上方只有一个「查看原文 / 查看译文」入口 + 翻译状态（翻译中 / 失败重试）。
+ * 折叠摘要（hint）永远是原文首行：
  * 摘要不翻译，避免「没展开就看到译文」和列表里闪来闪去。
  */
 @Composable
@@ -596,6 +604,8 @@ private fun ThinkingRow(
     translationEnabled: Boolean,
     translation: ThinkingTranslation?,
     onTranslate: (ChatMessage) -> Unit,
+    /** 翻译失败后点「重试」：清掉失败标记，从没译完的段落继续。 */
+    onRetryTranslate: (ChatMessage) -> Unit = onTranslate,
     /** 分组内由分组正文统一限高滚动，行自己不再套一层滚动。 */
     capsBody: Boolean = true,
 ) {
@@ -621,25 +631,23 @@ private fun ThinkingRow(
     }
     // onTranslate 每次重组都是新 lambda：用 rememberUpdatedState 取最新实现，避免效应抖动。
     val requestTranslation = rememberUpdatedState(onTranslate)
+    val retryTranslation = rememberUpdatedState(onRetryTranslate)
 
-    // 只在「开关打开 + 已展开 + 消息不再流式」时自动请求一次：
-    // 流式中展开先显示原文，消息落定（streaming 变 false）这里会再触发一次；
-    // 失败后不自动重试，交给用户点「重试」，避免反复打到可能限流的翻译服务。
+    // 「开关打开 + 已展开」就跟着段落翻译：每写出一段（空行分隔）就请求一次，
+    // 思考结束时再请求一次翻最后那段。repository 按段落去重，只翻还没译的段落，
+    // 所以这里是「段落翻译」而不是「等整段思考结束再翻」。失败后不自动重试。
+    val paragraphCount = remember(message.text) { translationParagraphCount(message.text) }
     LaunchedEffect(
         translationEnabled,
         expanded,
         message.id,
+        paragraphCount,
         message.streaming,
-        message.text.length,
-        translation?.status,
         translation?.requestKey,
     ) {
         if (!translationEnabled || !expanded) return@LaunchedEffect
-        if (message.streaming || message.text.isBlank()) return@LaunchedEffect
-        val current = translation
-        if (current != null && (current.isDone || current.isLoading || current.isFailed)) {
-            return@LaunchedEffect
-        }
+        if (message.text.isBlank()) return@LaunchedEffect
+        if (translation?.isFailed == true) return@LaunchedEffect
         requestTranslation.value(message)
     }
 
@@ -657,19 +665,19 @@ private fun ThinkingRow(
         if (translationEnabled) {
             ThinkingTranslationBar(
                 translation = translation,
-                streaming = message.streaming,
                 showTranslated = showTranslated,
                 onShowTranslatedChange = { showTranslated = it },
-                onRetry = { requestTranslation.value(message) },
+                onRetry = { retryTranslation.value(message) },
             )
         }
-        val translatedText = translation?.takeIf { it.isDone }?.displayText
+        // 有译文段落就先显示译文（没译完的尾段保持原文），边思考边看得到结果。
+        val translatedText = translation?.takeIf { it.hasTranslation }?.displayText
         when {
             // 没开翻译 / 用户切回原文：原文永远可访问。
             !translationEnabled || !showTranslated -> ThinkingOriginalText(message)
             translatedText != null -> ThinkingTranslatedText(translatedText)
-            // 译文还没就绪（翻译中 / 失败 / 流式）时先看原文：展开不出现空白面板，
-            // 翻译完成后自动切换到译文；失败时工具行上有「重试」。
+            // 译文还没就绪（第一段还没翻完 / 失败）时先看原文：展开不出现空白面板，
+            // 翻完第一段自动切换到译文；失败时工具行上有「重试」。
             else -> ThinkingOriginalText(message)
         }
     }
@@ -707,33 +715,24 @@ private fun ThinkingTranslatedText(text: String) {
  * 展开思考行顶部的翻译入口：一个常显的「查看原文 / 查看译文」入口 + 状态。
  *
  * 与 DSH 桌面端一致：展开即翻译，正文默认译文，入口写「查看原文」；点一下切回原文，
- * 入口变成「查看译文」。翻译中/失败时入口旁边显示状态，失败可重试。
+ * 入口变成「查看译文」。翻译是逐段进行的：翻好第一段就出现切换入口，
+ * 后面还在翻时入口旁边带一个「翻译中…」；失败时入口让位给原因 + 重试。
  * 这条工具行只在展开态出现——折叠摘要永远原文，不翻译。
  */
 @Composable
 private fun ThinkingTranslationBar(
     translation: ThinkingTranslation?,
-    streaming: Boolean,
     showTranslated: Boolean,
     onShowTranslatedChange: (Boolean) -> Unit,
     onRetry: () -> Unit,
 ) {
     val colorScheme = MaterialTheme.colorScheme
-    val done = translation?.isDone == true
-    val loading = translation?.isLoading == true
+    val pending = translation?.isPending == true
+    val translated = translation?.hasTranslation == true
     val failed = translation?.isFailed == true
 
-    // 还没有译文可看：流式中只提示「等思考结束」，其余情况这行不出现。
-    if (translation == null) {
-        if (!streaming) return
-        TranslationStatusText(
-            text = stringResource(R.string.thinking_translation_wait_finish),
-            color = colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-        )
-        return
-    }
     // 失败且没有译文：保留原文，入口让位给「翻译失败 + 重试」。
-    if (failed && !done) {
+    if (failed && !translated) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -759,6 +758,16 @@ private fun ThinkingTranslationBar(
         return
     }
 
+    // 第一段还没翻好：正文仍是原文，这一行只报状态。
+    if (!translated) {
+        if (!pending) return
+        TranslationStatusText(
+            text = stringResource(R.string.thinking_translation_loading),
+            color = colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+        )
+        return
+    }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -766,30 +775,46 @@ private fun ThinkingTranslationBar(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        if (loading) {
-            // 译文还没回来：正文仍是原文，这一行只报状态，不出现「查看原文」入口。
+        // 单一入口：当前看译文 → 「查看原文」；当前看原文 → 「查看译文」。
+        Text(
+            text = stringResource(
+                if (showTranslated) {
+                    R.string.thinking_translation_show_original
+                } else {
+                    R.string.thinking_translation_show_translated
+                },
+            ),
+            color = colorScheme.primary,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .clickable(role = Role.Button) { onShowTranslatedChange(!showTranslated) }
+                .padding(horizontal = 6.dp, vertical = 2.dp),
+        )
+        // 后面还在翻 / 翻到一半失败：入口旁边带状态，已译好的部分照常可读。
+        if (pending) {
             TranslationStatusText(
-                text = stringResource(R.string.thinking_translation_loading),
+                text = stringResource(R.string.thinking_translation_partial),
                 color = colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
             )
-        } else {
-            // 单一入口：当前看译文 → 「查看原文」；当前看原文 → 「查看译文」。
-            Text(
-                text = stringResource(
-                    if (showTranslated) {
-                        R.string.thinking_translation_show_original
-                    } else {
-                        R.string.thinking_translation_show_translated
-                    },
-                ),
-                color = colorScheme.primary,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Medium,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .clickable(role = Role.Button) { onShowTranslatedChange(!showTranslated) }
-                    .padding(horizontal = 6.dp, vertical = 2.dp),
+        } else if (failed) {
+            TranslationStatusText(
+                text = translation.message?.takeIf { it.isNotBlank() }
+                    ?: stringResource(R.string.thinking_translation_failed),
+                color = colorScheme.error.copy(alpha = 0.85f),
+                modifier = Modifier.weight(1f, fill = false),
             )
+            if (translation.retryable) {
+                TranslationStatusText(
+                    text = stringResource(R.string.thinking_translation_retry),
+                    color = colorScheme.primary,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(role = Role.Button, onClick = onRetry)
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+            }
         }
     }
 }
@@ -824,6 +849,7 @@ private fun WorkGroupCard(
     translationEnabled: Boolean,
     translations: Map<String, ThinkingTranslation>,
     onTranslate: (ChatMessage) -> Unit,
+    onRetryTranslate: (ChatMessage) -> Unit,
 ) {
     val colorScheme = MaterialTheme.colorScheme
     var expanded by rememberSaveable(
@@ -887,6 +913,7 @@ private fun WorkGroupCard(
                         translationEnabled = translationEnabled,
                         translations = translations,
                         onTranslate = onTranslate,
+                        onRetryTranslate = onRetryTranslate,
                     )
                 }
             }
@@ -1036,6 +1063,7 @@ private fun WorkItem(
     translationEnabled: Boolean,
     translations: Map<String, ThinkingTranslation>,
     onTranslate: (ChatMessage) -> Unit,
+    onRetryTranslate: (ChatMessage) -> Unit,
 ) {
     when (message.role) {
         ChatRole.THINKING -> ThinkingRow(
@@ -1044,6 +1072,7 @@ private fun WorkItem(
             translationEnabled = translationEnabled,
             translation = translations[message.id],
             onTranslate = onTranslate,
+            onRetryTranslate = onRetryTranslate,
             capsBody = false,
         )
         ChatRole.TOOL -> ToolStepRow(message, level, live, capsBody = false)

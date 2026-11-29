@@ -70,6 +70,7 @@ fun SubagentPreviewScreen(
     translationEnabled: Boolean = false,
     translations: Map<String, ThinkingTranslation> = emptyMap(),
     onTranslate: (ChatMessage) -> Unit = {},
+    onRetryTranslate: (ChatMessage) -> Unit = onTranslate,
     imageFetcher: ImageFetcher? = null,
 ) {
     val colorScheme = MaterialTheme.colorScheme
@@ -97,6 +98,7 @@ fun SubagentPreviewScreen(
                 translationEnabled = translationEnabled,
                 translations = translations,
                 onTranslate = onTranslate,
+                onRetryTranslate = onRetryTranslate,
                 running = preview.running,
                 // 只读预览只显示最新一页，不做上翻分页。
                 hasOlder = false,

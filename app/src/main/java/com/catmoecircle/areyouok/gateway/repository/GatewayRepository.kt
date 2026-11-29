@@ -155,14 +155,38 @@ class GatewayRepository(
     /**
      * 思考链翻译状态（按 messageId 缓存，UI 直接按消息 id 查）。
      *
-     * 只有用户展开思考行、且这条消息已经停止流式时才发起请求（见 `ThinkingRow`）。
-     * 失败只落成 [ThinkingTranslationStatus.FAILED]，不向 UI 抛异常。
+     * 用户展开思考行即开始翻译，**不等整段思考结束**：按空行把思考切成段落，
+     * 段落后面一旦出现空行（说明这段已经写完）就立刻送去翻译，边思考边出译文；
+     * 还没写完的尾段先显示原文，译完自动替换。失败只落成
+     * [ThinkingTranslationStatus.FAILED]，不向 UI 抛异常。
      */
     private val _translations = MutableStateFlow<Map<String, ThinkingTranslation>>(emptyMap())
     val translations: StateFlow<Map<String, ThinkingTranslation>> = _translations.asStateFlow()
 
-    /** 正在请求翻译的 messageId：同一消息不重复发起（展开/重试连点不会打爆网关）。 */
-    private val translationInFlight = HashSet<String>()
+    /**
+     * 每条思考消息的分段翻译会话（已译段落缓存 + 在飞 worker），按最近使用排序。
+     *
+     * UI 每次思考增量都会调一次 [translateThinking]：这里只更新「最新原文 / 是否还在流式」，
+     * worker 自己循环挑还没译的段落串行请求，所以增量再快也只按段落后台翻译。
+     */
+    private val translationSessions =
+        object : LinkedHashMap<String, TranslationSession>(16, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<String, TranslationSession>?,
+            ): Boolean {
+                val evict = size > MAX_TRANSLATION_SESSIONS
+                // 淘汰的会话要把在飞的请求停掉，否则后台 worker 会一直翻没人看的内容；
+                // 同时丢掉已发布的快照，避免状态表和会话表各留一份长文本。
+                eldest?.takeIf { evict }?.let { entry ->
+                    entry.value.dispose()
+                    _translations.update { current -> current - entry.key }
+                }
+                return evict
+            }
+        }
+
+    /** 保护 [translationSessions] / [TranslationSession] 的可变状态与 [_translations] 发布顺序。 */
+    private val translationLock = Any()
 
     /** 网关给的「单次翻译字符上限」缓存；null 表示还没问到，取不到时用 4000。 */
     @Volatile
@@ -1517,119 +1541,179 @@ class GatewayRepository(
      * 只清缓存，不主动请求：真正发请求仍然由用户展开的思考行触发。
      */
     fun clearTranslations() {
+        val sessions = synchronized(translationLock) {
+            translationSessions.values.toList().also { translationSessions.clear() }
+        }
+        sessions.forEach { it.dispose() }
         _translations.value = emptyMap()
     }
 
     /**
-     * 翻译一条思考消息（展开思考行时触发；失败只返回 FAILED，不抛给 UI）。
+     * 翻译一条思考消息（展开思考行后，每来一段增量都会调用一次）。
      *
-     * - 同一 messageId + provider + 目标语言已有译文或正在加载时直接复用，不重复请求；
-     * - 长文本按 [splitForTranslation] 分段后**串行**请求，再按原顺序拼接（保序、避免限流）；
-     * - 换 provider / 目标语言按新参数重翻，旧译文保留到新结果返回；
-     * - 用户在请求途中取消（离开页面）时状态复位成 IDLE，不留「翻译中」残影。
+     * **不等整段思考结束**：按空行切段落，段落写完（后面出现空行）就立刻排队翻译，
+     * 翻好一段推一次译文，边思考边出结果；还没写完的尾段先显示原文，写完再补译。
+     * 已译段落按原文缓存，重复调用（流式增量）不会重复请求。
+     *
+     * 失败时停下并保留已有译文，**不自动重试**（避免反复打限流接口），由用户点
+     * 「重试」走 [retryThinkingTranslation]。
+     *
+     * @param streaming 这条思考是否还在流式输出：决定最后一段算不算写完。
      */
     suspend fun translateThinking(
         messageId: String,
         text: String,
         provider: String,
         targetLanguage: String,
+        streaming: Boolean = false,
     ): ThinkingTranslation {
-        val trimmed = text.trim()
-        if (messageId.isBlank() || trimmed.isEmpty()) return ThinkingTranslation.Idle
+        if (messageId.isBlank() || text.isBlank()) return ThinkingTranslation.Idle
         val providerId = provider.trim().ifBlank { DEFAULT_TRANSLATION_PROVIDER }
         val target = targetLanguage.trim().ifBlank { DEFAULT_TRANSLATION_TARGET }
         val requestKey = translationRequestKey(providerId, target)
-
-        _translations.value[messageId]?.let { current ->
-            if (current.requestKey == requestKey && (current.isLoading || current.isDone)) return current
+        val limit = translationChunkLimit()
+        val session = obtainTranslationSession(messageId, providerId, target, requestKey)
+        // 发布和状态更新放在同一把锁里：worker 也可能同时推译文，避免旧快照盖掉新译文。
+        val snapshot = synchronized(translationLock) {
+            if (session.disposed) return ThinkingTranslation.Idle
+            session.update(text, streaming = streaming, maxChars = limit)
+            session.snapshot().also { publishTranslation(messageId, it) }
         }
-        if (!beginTranslationRequest(messageId)) {
-            // 同一消息已有请求在飞：把当前状态交回 UI，结果靠 StateFlow 推。
-            return _translations.value[messageId]
-                ?: ThinkingTranslation.loading(providerId, target, requestKey)
-                    .also { publishTranslation(messageId, it) }
-        }
-
-        publishTranslation(messageId, ThinkingTranslation.loading(providerId, target, requestKey))
-        return try {
-            val done = requestTranslation(trimmed, providerId, target, requestKey)
-            publishTranslation(messageId, done)
-            done
-        } catch (cancelled: CancellationException) {
-            // 取消不是失败：清掉「翻译中」，下次展开重新发起。
-            publishTranslation(messageId, ThinkingTranslation.Idle)
-            throw cancelled
-        } catch (error: Throwable) {
-            val failed = ThinkingTranslation.failed(
-                message = error.toUserMessage(),
-                provider = providerId,
-                targetLanguage = target,
-                requestKey = requestKey,
-                // 参数错误重试也没用；其余（超时/限流/服务不可用）都值得重试。
-                retryable = (error as? GatewayException)?.code != GatewayException.CODE_INVALID_REQUEST,
-            )
-            publishTranslation(messageId, failed)
-            failed
-        } finally {
-            endTranslationRequest(messageId)
-        }
+        ensureTranslationWorker(session)
+        return snapshot
     }
 
-    /** 分段翻译并保序拼接；任一片段失败都抛给 [translateThinking] 折成 FAILED。 */
-    private suspend fun requestTranslation(
+    /** 用户点「重试」：清掉失败标记，从没译完的段落继续（已译段落直接复用）。 */
+    suspend fun retryThinkingTranslation(
+        messageId: String,
         text: String,
         provider: String,
         targetLanguage: String,
-        requestKey: String,
+        streaming: Boolean = false,
     ): ThinkingTranslation {
-        val chunks = splitForTranslation(text, translationChunkLimit())
-        if (chunks.isEmpty()) return ThinkingTranslation.Idle
-        val parts = ArrayList<String>(chunks.size)
-        var actualProvider = provider
-        for (chunk in chunks) {
-            val response = transport.api.translate(
-                text = chunk,
-                targetLanguage = targetLanguage,
-                provider = provider,
-            )
-            val translated = response.text.trim()
-            if (translated.isEmpty()) {
-                throw GatewayException(GatewayException.CODE_TRANSLATION_FAILED, 0, "翻译结果为空")
-            }
-            response.provider.takeIf { it.isNotBlank() }?.let { actualProvider = it }
-            parts += translated
+        synchronized(translationLock) {
+            translationSessions[messageId]?.clearFailure()
         }
-        return ThinkingTranslation.done(
-            text = parts.joinToString(TRANSLATION_CHUNK_JOIN),
-            provider = actualProvider,
-            targetLanguage = targetLanguage,
-            requestKey = requestKey,
-        )
+        return translateThinking(messageId, text, provider, targetLanguage, streaming)
+    }
+
+    /**
+     * 取（或按新参数重建）一条思考消息的翻译会话。
+     *
+     * 换 provider / 目标语言时旧译文不再有效：撤掉已发布的译文，避免 UI 顶着旧语言。
+     */
+    private fun obtainTranslationSession(
+        messageId: String,
+        provider: String,
+        targetLanguage: String,
+        requestKey: String,
+    ): TranslationSession = synchronized(translationLock) {
+        val existing = translationSessions[messageId]
+        if (existing != null && !existing.disposed && existing.requestKey == requestKey) {
+            return@synchronized existing
+        }
+        if (existing != null) {
+            existing.dispose()
+            _translations.update { current -> current - messageId }
+        }
+        TranslationSession(messageId, provider, targetLanguage, requestKey)
+            .also { translationSessions[messageId] = it }
+    }
+
+    /** 起一个后台 worker 把「已写完、还没译」的段落按顺序翻掉；同一消息只有一个。 */
+    private fun ensureTranslationWorker(session: TranslationSession) {
+        synchronized(translationLock) {
+            if (session.disposed || session.failure != null || session.job?.isActive == true) return
+            session.job = scope.launch { runTranslationWorker(session) }
+        }
+    }
+
+    /** 段落串行翻译：每译完一段推一次译文，思考继续增长时由下次调用补新段落。 */
+    private suspend fun runTranslationWorker(session: TranslationSession) {
+        while (true) {
+            val text = synchronized(translationLock) {
+                if (session.disposed) return
+                session.pendingFragment()
+            }
+            if (text == null) {
+                // 收尾：先放掉 job 再看一眼，避免「worker 正要退出时新段落刚好到」丢唤醒。
+                val restart = synchronized(translationLock) {
+                    session.job = null
+                    !session.disposed && session.failure == null && session.pendingFragment() != null
+                }
+                if (restart) ensureTranslationWorker(session)
+                return
+            }
+            val translated = try {
+                val response = transport.api.translate(
+                    text = text,
+                    targetLanguage = session.targetLanguage,
+                    provider = session.provider,
+                )
+                response.provider.takeIf { it.isNotBlank() }?.let {
+                    synchronized(translationLock) { session.actualProvider = it }
+                }
+                response.text.trim()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                failTranslation(session, error)
+                return
+            }
+            if (translated.isEmpty()) {
+                failTranslation(
+                    session,
+                    GatewayException(GatewayException.CODE_TRANSLATION_FAILED, 0, "翻译结果为空"),
+                )
+                return
+            }
+            synchronized(translationLock) {
+                if (session.disposed) return
+                session.cache[text] = translated
+                publishTranslation(session.messageId, session.snapshot())
+            }
+        }
+    }
+
+    private fun failTranslation(session: TranslationSession, error: Throwable) {
+        synchronized(translationLock) {
+            if (session.disposed) return
+            // 先把 job 放掉：worker 已经决定收工，这样用户点「重试」能马上起新的 worker。
+            session.job = null
+            session.fail(
+                message = error.toUserMessage(),
+                // 参数错误重试也没用；其余（超时/限流/服务不可用）都值得重试。
+                retryable = (error as? GatewayException)?.code != GatewayException.CODE_INVALID_REQUEST,
+            )
+            publishTranslation(session.messageId, session.snapshot())
+        }
     }
 
     /** 分段上限：优先用网关 /v1/translate/providers 的 maxTextChars，取不到回落 4000。 */
     private suspend fun translationChunkLimit(): Int {
         translationMaxChars?.let { return it }
-        val max = runCatching { transport.api.translationProviders() }
-            .getOrNull()
-            ?.effectiveMaxTextChars
-            ?: DEFAULT_TRANSLATION_MAX_CHARS
+        val max = try {
+            transport.api.translationProviders().effectiveMaxTextChars
+        } catch (cancelled: CancellationException) {
+            // 取消不能当成「探测失败」：否则会把兜底值缓存下来，之后一直按错的长度切段。
+            throw cancelled
+        } catch (_: Throwable) {
+            DEFAULT_TRANSLATION_MAX_CHARS
+        }
         translationMaxChars = max
         return max
     }
 
+    /** 发布译文快照；调用方负责保持在 [translationLock] 内，保证「状态更新 → 发布」有序。 */
     private fun publishTranslation(messageId: String, translation: ThinkingTranslation) {
-        _translations.update { current -> current + (messageId to translation) }
-    }
-
-    private fun beginTranslationRequest(messageId: String): Boolean =
-        synchronized(translationInFlight) { translationInFlight.add(messageId) }
-
-    private fun endTranslationRequest(messageId: String) {
-        synchronized(translationInFlight) { translationInFlight.remove(messageId) }
+        _translations.update { current ->
+            // 流式增量每来一次就调一次：快照没变就别发，免得整行反复重组。
+            if (current[messageId] == translation) current else current + (messageId to translation)
+        }
     }
 
     fun close() {
+        clearTranslations()
         disconnect()
         runCatching { transport.shutdown() }
     }
@@ -1682,19 +1766,32 @@ class GatewayRepository(
 
 // ---------------------------------------------------------------- 思考链翻译
 
-/** 思考链翻译状态机的四种状态（UI 只读，不自己跑请求）。 */
-enum class ThinkingTranslationStatus { IDLE, LOADING, DONE, FAILED }
+/**
+ * 思考链翻译状态（UI 只读，不自己跑请求）。
+ *
+ * - IDLE：还没开始；
+ * - LOADING：已有段落送去翻译，但还没有任何译文回来；
+ * - PARTIAL：已经译出一部分段落，后面的还在写/还在翻（边思考边出译文）；
+ * - DONE：能译的段落都译完了；
+ * - FAILED：中途失败，保留已译段落，等用户点「重试」。
+ */
+enum class ThinkingTranslationStatus { IDLE, LOADING, PARTIAL, DONE, FAILED }
 
 /**
  * 一条思考消息的翻译快照（repository 按 messageId 缓存在 [GatewayRepository.translations]）。
+ *
+ * 翻译是**按段落增量**做的：`text` 是「已译段落 + 还没译的段落原文」拼起来的可展示文本，
+ * 所以句子会一段段变中文，而不是等整段思考结束后才整体出现。
  *
  * 失败只落到 FAILED 并带上可直接展示的中文原因：UI 保留原文 + 显示「重试」，
  * 不会因为翻译失败打断对话。
  */
 data class ThinkingTranslation(
     val status: ThinkingTranslationStatus = ThinkingTranslationStatus.IDLE,
-    /** 译文；只有 DONE 时才有值。 */
+    /** 可展示文本；有译文段落或原文时才有值。 */
     val text: String? = null,
+    /** 是否至少有一段已经译出（决定要不要给「查看原文 / 查看译文」入口）。 */
+    val hasTranslation: Boolean = false,
     /** 实际干活的翻译服务（网关回显）。 */
     val provider: String = "",
     /** 目标语言（BCP-47，如 `zh-CN`）。 */
@@ -1708,8 +1805,12 @@ data class ThinkingTranslation(
 ) {
     val isIdle: Boolean get() = status == ThinkingTranslationStatus.IDLE
     val isLoading: Boolean get() = status == ThinkingTranslationStatus.LOADING
+    val isPartial: Boolean get() = status == ThinkingTranslationStatus.PARTIAL
     val isDone: Boolean get() = status == ThinkingTranslationStatus.DONE
     val isFailed: Boolean get() = status == ThinkingTranslationStatus.FAILED
+
+    /** 还在翻（有段落等着译）：UI 显示「翻译中…」，但正文照常可看。 */
+    val isPending: Boolean get() = isLoading || isPartial
 
     /** 可展示的译文（空串按「没有译文」处理）。 */
     val displayText: String?
@@ -1718,40 +1819,17 @@ data class ThinkingTranslation(
     companion object {
         /** 还没翻译（或取消后复位）。 */
         val Idle: ThinkingTranslation = ThinkingTranslation()
-
-        fun loading(provider: String, targetLanguage: String, requestKey: String): ThinkingTranslation =
-            ThinkingTranslation(
-                status = ThinkingTranslationStatus.LOADING,
-                provider = provider,
-                targetLanguage = targetLanguage,
-                requestKey = requestKey,
-            )
-
-        fun done(text: String, provider: String, targetLanguage: String, requestKey: String): ThinkingTranslation =
-            ThinkingTranslation(
-                status = ThinkingTranslationStatus.DONE,
-                text = text,
-                provider = provider,
-                targetLanguage = targetLanguage,
-                requestKey = requestKey,
-            )
-
-        fun failed(
-            message: String,
-            provider: String,
-            targetLanguage: String,
-            requestKey: String,
-            retryable: Boolean = true,
-        ): ThinkingTranslation = ThinkingTranslation(
-            status = ThinkingTranslationStatus.FAILED,
-            provider = provider,
-            targetLanguage = targetLanguage,
-            message = message,
-            retryable = retryable,
-            requestKey = requestKey,
-        )
     }
 }
+
+/** 思考链里「一段已经写完、可以送去翻译」的片段。 */
+internal data class TranslationFragment(
+    val text: String,
+    /** 紧跟在这一段后面的空白（空行），拼接时原样放回，不丢排版。 */
+    val suffix: String,
+    /** 这段是否已经写完：没写完的尾段先显示原文，写完了再翻译。 */
+    val complete: Boolean,
+)
 
 /** 默认翻译服务（网关契约里的 defaultProvider）。 */
 internal const val DEFAULT_TRANSLATION_PROVIDER = "bing"
@@ -1762,86 +1840,121 @@ internal const val DEFAULT_TRANSLATION_TARGET = "zh-CN"
 /** 网关没给 maxTextChars 时的分段上限。 */
 internal const val DEFAULT_TRANSLATION_MAX_CHARS = TranslationProvidersResponse.DEFAULT_MAX_TEXT_CHARS
 
-/** 多个片段译文之间的连接符：分段只发生在段落边界，用空行还原段落结构。 */
-private const val TRANSLATION_CHUNK_JOIN = "\n\n"
+/** 同时保留多少条思考消息的翻译会话（超了按最近最少使用丢弃，防止长会话内存膨胀）。 */
+private const val MAX_TRANSLATION_SESSIONS = 32
 
 /** 翻译请求参数指纹（provider + 目标语言）。 */
 internal fun translationRequestKey(provider: String, targetLanguage: String): String =
     provider.trim() + "|" + targetLanguage.trim()
 
-/** 连续 2 个以上换行视为段落分隔（空行）。 */
-private val PARAGRAPH_SEPARATOR = Regex("\n{2,}")
-
-/** 句末标点：中英文都覆盖，切在这里读者不会觉得断在半句。 */
-private val SENTENCE_ENDINGS = charArrayOf('。', '！', '？', '.', '!', '?', '；', ';')
+/** 连续 2 个以上换行视为段落分隔（空行）；分隔符会原样留在前一段的 suffix 里。 */
+private val PARAGRAPH_SEPARATOR = Regex("\\n{2,}")
 
 /**
- * 把一段思考链切成 ≤ [maxChars] 个 UTF-16 码元的片段（纯函数，便于 JVM 单测）。
+ * 已写完的段落数（连续空行的个数）。
  *
- * 规则（对齐 DSH 官方 cot-translation 的分片行为）：
- * - 优先按**空行/段落**切：相邻短段落会合并到同一片段，片段之间用空行连接；
- * - 单段超长时再按换行 → 句末标点 → 空白退让，仍找不到边界就硬切；
- * - **绝不切断代理对**（emoji 等 4 字节字符）：边界落在高/低代理之间时前后挪一位；
- * - 跳过空段（连续空行、首尾空白不产生空片段）；
- * - 输入为空/全空白返回空列表（调用方据此跳过请求）。
- *
- * @param maxChars 单段上限（UTF-16 码元）；非正数按 1 处理（此时允许 2 个码元的代理对一起输出）。
+ * UI 用它当「该不该再请求一次翻译」的信号：这个数一变就说明又多了一段能翻，
+ * 比按正文长度触发省请求——同一段里逐字增长不会触发请求。
  */
-fun splitForTranslation(text: String, maxChars: Int = DEFAULT_TRANSLATION_MAX_CHARS): List<String> {
+internal fun translationParagraphCount(text: String): Int =
+    PARAGRAPH_SEPARATOR.findAll(text.replace("\r\n", "\n")).count()
+
+/** 超长段落里优先退让到的空白（含后面的非空白尾巴，用来定位退让点）。 */
+private val TRAILING_WHITESPACE_RUN = Regex("\\s+\\S*$")
+
+/** 段首/切点之后的空白：作为前一段的 suffix 保留，拼接时原样放回，但不送去翻译。 */
+private val LEADING_WHITESPACE_RUN = Regex("^\\s+")
+
+/**
+ * 把（可能还在流式的）思考链切成可翻译片段（纯函数，便于 JVM 单测）。
+ *
+ * 对齐 DSH 官方 cot-translation 的分片行为：
+ * - 以**空行**分段：段落之间的空行留在前一段的 `suffix` 里，拼接时还原原排版；
+ * - 只有「后面已经出现空行」或「思考已结束」的段落才算写完（`complete`），
+ *   这样模型还在写的那段不会被反复提交、也不会把半句话译坏；
+ * - 单段超长时按空白退让切小，仍找不到边界就硬切；
+ * - **绝不切断代理对**（emoji 等 4 字节字符）；
+ * - 空白不产生空片段（首部空白丢弃，其余原样挂到相邻片段上）；输入为空/全空白返回空列表。
+ *
+ * 不变式：`fragments.joinToString("") { it.text + it.suffix }` 等于去掉首部空白的原文。
+ *
+ * @param running 思考是否还在流式输出：true 时最后一段算「没写完」。
+ * @param maxChars 单段上限（UTF-16 码元）。
+ */
+internal fun reasoningFragments(
+    text: String,
+    running: Boolean,
+    maxChars: Int = DEFAULT_TRANSLATION_MAX_CHARS,
+): List<TranslationFragment> {
     val limit = maxChars.coerceAtLeast(1)
     val normalized = text.replace("\r\n", "\n").replace('\r', '\n')
     if (normalized.isBlank()) return emptyList()
 
-    val chunks = ArrayList<String>()
-    val buffer = StringBuilder()
-    fun flush() {
-        val pending = buffer.toString().trim()
-        if (pending.isNotEmpty()) chunks.add(pending)
-        buffer.setLength(0)
+    val fragments = ArrayList<TranslationFragment>()
+
+    /** 把一段空白挂到上一段末尾（段落分隔、缩进都不送去翻译，只影响排版）。 */
+    fun appendWhitespace(whitespace: String) {
+        if (whitespace.isEmpty() || fragments.isEmpty()) return
+        val last = fragments.removeAt(fragments.lastIndex)
+        fragments += last.copy(suffix = last.suffix + whitespace)
     }
 
-    for (rawParagraph in normalized.split(PARAGRAPH_SEPARATOR)) {
-        val paragraph = rawParagraph.trim()
-        if (paragraph.isEmpty()) continue
-        if (paragraph.length <= limit) {
-            if (buffer.isEmpty()) {
-                buffer.append(paragraph)
-            } else if (buffer.length + 2 + paragraph.length <= limit) {
-                buffer.append("\n\n").append(paragraph)
+    var start = 0
+    while (true) {
+        val match = PARAGRAPH_SEPARATOR.find(normalized, start)
+        val end = match?.range?.first ?: normalized.length
+        var body = normalized.substring(start, end)
+        val indent = LEADING_WHITESPACE_RUN.find(body)?.value.orEmpty()
+        if (indent.isNotEmpty()) {
+            body = body.removePrefix(indent)
+            appendWhitespace(indent)
+        }
+        val suffix = match?.value ?: ""
+        val settled = match != null || !running
+        if (body.length <= limit) {
+            if (body.isNotEmpty()) {
+                fragments += TranslationFragment(body, suffix, settled)
             } else {
-                flush()
-                buffer.append(paragraph)
+                // 空段（连续空行 / 全空白）：只留排版，不产生空片段。
+                appendWhitespace(suffix)
             }
         } else {
-            flush()
-            chunks += splitOverlongParagraph(paragraph, limit)
+            val parts = splitOverlongBody(body, limit)
+            parts.forEachIndexed { index, part ->
+                val last = index == parts.lastIndex
+                fragments += TranslationFragment(
+                    text = part.text,
+                    suffix = if (last) part.suffix + suffix else part.suffix,
+                    complete = if (last) settled else true,
+                )
+            }
         }
+        if (match == null) return fragments
+        start = match.range.last + 1
     }
-    flush()
-    return chunks
 }
 
 /**
- * 超长段落切分：先找换行、句末标点等自然边界，退让不到就硬切。
+ * 超长正文切成 ≤ [limit] 的片段：优先在空白处断，退让至少发生在片段前半段之后
+ * 才采用，避免切出大量极短片段；切点修正到不落在代理对中间。
  *
- * 退让至少发生在片段前半段之后（`cut / 2`）才采用，避免切出大量极短片段。
+ * 返回片段把切点后的空白留在自己的 `suffix` 里，保证「各段 text + suffix 拼接 == 原文」。
  */
-private fun splitOverlongParagraph(paragraph: String, limit: Int): List<String> {
-    val parts = ArrayList<String>()
-    var rest = paragraph
+private fun splitOverlongBody(body: String, limit: Int): List<TranslationFragment> {
+    val parts = ArrayList<TranslationFragment>()
+    var rest = body
     while (rest.length > limit) {
         var cut = safeCut(rest, limit)
         val window = rest.substring(0, cut)
-        val newline = window.lastIndexOf('\n')
-        val sentence = window.indexOfLast { it in SENTENCE_ENDINGS }
-        val natural = maxOf(newline, sentence)
-        if (natural > 0 && natural >= cut / 2) cut = safeCut(rest, natural)
-        val piece = rest.substring(0, cut).trim()
-        if (piece.isNotEmpty()) parts += piece
-        rest = rest.substring(cut).trimStart()
+        val whitespace = TRAILING_WHITESPACE_RUN.find(window)?.range?.first ?: -1
+        if (whitespace > 0 && whitespace >= cut / 2) cut = safeCut(rest, whitespace)
+        val piece = rest.substring(0, cut)
+        rest = rest.substring(cut)
+        val suffix = LEADING_WHITESPACE_RUN.find(rest)?.value.orEmpty()
+        rest = rest.removePrefix(suffix)
+        if (piece.isNotEmpty()) parts += TranslationFragment(piece, suffix, true)
     }
-    val tail = rest.trim()
-    if (tail.isNotEmpty()) parts += tail
+    if (rest.isNotEmpty()) parts += TranslationFragment(rest, "", true)
     return parts
 }
 
@@ -1863,3 +1976,87 @@ private fun safeCut(text: String, limit: Int): Int {
 private fun isHighSurrogate(c: Char): Boolean = c in '\uD800'..'\uDBFF'
 
 private fun isLowSurrogate(c: Char): Boolean = c in '\uDC00'..'\uDFFF'
+
+/**
+ * 一条思考消息的增量翻译会话（由 repository 持有，状态推给 UI 的 StateFlow）。
+ *
+ * 只记「最新原文 → 片段 + 每段的译文」，真正发请求的是 repository 的 worker：
+ * 每次流式增量只更新片段，worker 接着翻还没译的段落，所以增量再密也不会打爆网关。
+ * 译文按**段落原文**存：写完的段落文本不会再变，流式追加/重新切段都不会让缓存失效，
+ * 同一段原文重复出现也只翻一次。所有状态读写都走 repository 的锁。
+ */
+private class TranslationSession(
+    val messageId: String,
+    val provider: String,
+    val targetLanguage: String,
+    val requestKey: String,
+) {
+    /** 已译段落：段落原文 → 译文。 */
+    val cache = HashMap<String, String>()
+
+    var fragments: List<TranslationFragment> = emptyList()
+    var actualProvider: String = provider
+    var failure: String? = null
+    var retryable: Boolean = true
+    var job: Job? = null
+    var disposed: Boolean = false
+
+    fun update(text: String, streaming: Boolean, maxChars: Int) {
+        fragments = reasoningFragments(text, running = streaming, maxChars = maxChars)
+    }
+
+    /** 下一段要翻的原文：已写完、非空、还没译过；失败后不再自动继续。 */
+    fun pendingFragment(): String? {
+        if (failure != null) return null
+        return fragments.firstOrNull {
+            it.complete && it.text.isNotBlank() && !cache.containsKey(it.text)
+        }?.text
+    }
+
+    fun fail(message: String, retryable: Boolean) {
+        failure = message
+        this.retryable = retryable
+    }
+
+    fun clearFailure() {
+        failure = null
+    }
+
+    fun dispose() {
+        disposed = true
+        job?.cancel()
+        job = null
+    }
+
+    /** 拼出当前可展示文本：已译片段用译文，其余保持原文，空白原样放回。 */
+    fun displayText(): String = buildString {
+        fragments.forEach { fragment ->
+            append(cache[fragment.text] ?: fragment.text)
+            append(fragment.suffix)
+        }
+    }
+
+    fun snapshot(): ThinkingTranslation {
+        val display = displayText()
+        // 还有没译完的（排队的段落，或模型还在写的尾段）：都算「翻译进行中」。
+        val more = pendingFragment() != null || fragments.any { !it.complete }
+        val status = when {
+            failure != null -> ThinkingTranslationStatus.FAILED
+            more && cache.isEmpty() -> ThinkingTranslationStatus.LOADING
+            more -> ThinkingTranslationStatus.PARTIAL
+            cache.isNotEmpty() -> ThinkingTranslationStatus.DONE
+            else -> ThinkingTranslationStatus.IDLE
+        }
+        return ThinkingTranslation(
+            status = status,
+            text = display.takeIf { it.isNotBlank() },
+            // 「有没有可看的译文」看缓存而不是看状态：中途失败时已译的段落仍然值得切过去看。
+            hasTranslation = cache.isNotEmpty(),
+            provider = actualProvider,
+            targetLanguage = targetLanguage,
+            message = failure,
+            retryable = retryable,
+            requestKey = requestKey,
+        )
+    }
+}

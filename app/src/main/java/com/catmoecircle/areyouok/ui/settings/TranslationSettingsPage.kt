@@ -63,7 +63,7 @@ private val translationTargetOptions = listOf(
  * 思考链翻译子页：总开关 + 翻译服务 + 目标语言 + 隐私提示。
  *
  * 这里只存偏好（由 ChatScreen 写进 [GatewaySettings]）；真正的请求由
- * `GatewayRepository.translateThinking` 在用户展开思考行时发起。
+ * `GatewayRepository.translateThinking` 在用户展开思考行后按段落增量发起。
  * 关掉总开关时下面两组置灰但仍可见：能看到有哪些选项，只是暂时不生效。
  */
 @Composable

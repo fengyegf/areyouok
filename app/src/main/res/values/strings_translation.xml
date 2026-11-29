@@ -5,7 +5,7 @@
     <!-- 设置页：思考链翻译 -->
     <string name="settings_translation_title">思考链翻译</string>
     <string name="settings_translation_enable_title">翻译思考链</string>
-    <string name="settings_translation_enable_desc">展开思考链时把推理过程翻译成目标语言；折叠摘要和正文不翻译。</string>
+    <string name="settings_translation_enable_desc">展开思考链时把推理过程按段落翻译成目标语言，边思考边出译文；折叠摘要和正文不翻译。</string>
     <string name="settings_translation_provider_section">翻译服务</string>
     <string name="settings_translation_provider_bing">Bing</string>
     <string name="settings_translation_provider_bing_desc">免费，无需 API Key</string>
@@ -23,8 +23,8 @@
     <string name="thinking_translation_show_original">查看原文</string>
     <string name="thinking_translation_show_translated">查看译文</string>
     <string name="thinking_translation_loading">翻译中…</string>
+    <string name="thinking_translation_partial">后面的还在翻…</string>
     <string name="thinking_translation_failed">翻译失败</string>
     <string name="thinking_translation_retry">重试</string>
-    <string name="thinking_translation_wait_finish">思考结束后可翻译</string>
 
 </resources>
