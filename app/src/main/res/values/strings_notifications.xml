@@ -6,7 +6,7 @@
 <resources>
     <!-- 通知权限行：点进本 App 的通知设置页（不是系统级「通知管理」）。 -->
     <string name="settings_notifications_app_settings_title">本应用的通知设置</string>
-    <string name="settings_notifications_app_settings_desc">在系统里调整本应用的通知总开关、通知类别与悬浮通知</string>
+    <string name="settings_notifications_app_settings_desc">手动赋予通知权限</string>
 
     <!-- 未授权时的「重新授权」入口。 -->
     <string name="settings_notifications_permission_request_title">重新授权通知</string>

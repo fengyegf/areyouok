@@ -39,6 +39,7 @@ object NotificationConversations {
     /** 会话对应的动态快捷方式 id。 */
     fun shortcutId(sessionId: String): String = SHORTCUT_PREFIX + sessionId
 
+
     /** 会话的内容 URI：快捷方式与气泡 Activity 都靠它识别是哪个会话。 */
     fun contentUri(sessionId: String): Uri = Uri.parse("dshgw://session/" + Uri.encode(sessionId))
 

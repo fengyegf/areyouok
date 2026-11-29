@@ -59,12 +59,12 @@ class GatewaySettings(context: Context) {
     /**
      * 通知气泡：把审批 / 提问 / 完成提醒以系统通知气泡（BubbleMetadata）显示。
      *
-     * 默认关闭，必须由用户点一次「激活气泡」才启用：气泡需要系统侧的授权
-     * （首次显示气泡时系统会弹权限框），静默打开只会让用户不知道发生了什么。
-     * 气泡完全由系统通知承载：不需要悬浮窗权限，用户随时可以在系统设置里关掉。
+     * 默认开启：打开 App 时前台服务就会按气泡格式发常驻对话通知，气泡入口即注册好，
+     * 不需要再去设置页手动「激活」。以气泡还是普通通知显示由系统决定；用户随时可以
+     * 在 App 或系统设置里关掉（关掉后回到普通通知，功能不变）。
      */
     var bubbleNotificationsEnabled: Boolean
-        get() = prefs.getBoolean(KEY_BUBBLE_NOTIFICATIONS, false)
+        get() = prefs.getBoolean(KEY_BUBBLE_NOTIFICATIONS, true)
         set(value) = prefs.edit().putBoolean(KEY_BUBBLE_NOTIFICATIONS, value).apply()
 
     /**

@@ -123,6 +123,21 @@ class GatewayRuntime private constructor(context: Context) {
         _appVisible.value = visible
     }
 
+    /**
+     * 气泡窗口（[com.catmoecircle.areyouok.ui.gateway.BubbleActivity]）当前是否展开。
+     *
+     * 气泡窗口锚定在发布它的那条通知上：撤掉通知，展开中的窗口会被系统连根收起。
+     * 前台服务同步「常驻对话气泡」时据此区分——展开中切会话必须在原通知上原地更新，
+     * 没展开才走「撤旧建新」（见 GatewayService.syncConversationBubble）。
+     */
+    @Volatile
+    var bubbleWindowOpen: Boolean = false
+        private set
+
+    fun setBubbleWindowOpen(open: Boolean) {
+        bubbleWindowOpen = open
+    }
+
     val deviceName: String =
         listOf(Build.MANUFACTURER, Build.MODEL)
             .filter { it.isNotBlank() }

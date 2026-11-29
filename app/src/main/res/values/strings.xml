@@ -86,7 +86,7 @@
     <string name="settings_notifications_completion_title">任务完成提醒</string>
     <string name="settings_notifications_completion_desc">对话跑完一轮后弹窗提醒，点通知回到对应对话</string>
     <string name="settings_background_popup_title">后台弹出界面</string>
-    <string name="settings_background_popup_desc">允许气泡在 App 位于后台时打开界面；MIUI 上未开启时点气泡会白屏</string>
+    <string name="settings_background_popup_desc">允许app在后台也能与气泡正常交互数据</string>
     <string name="settings_about_title">基础信息</string>
     <string name="settings_app_label">应用</string>
     <string name="settings_device_name">设备名称</string>
@@ -299,10 +299,10 @@
     <string name="settings_bubbles_enabled_title">气泡提醒</string>
     <string name="settings_bubbles_enabled_desc">首次使用需要点一次激活；审批、提问和任务完成以系统通知气泡显示，系统不支持时自动退回普通通知</string>
     <string name="settings_bubbles_activate_title">激活气泡</string>
-    <string name="settings_bubbles_activate_desc">点一次打开系统气泡设置，允许本应用使用气泡</string>
-    <string name="settings_bubbles_activated">已激活</string>
-    <string name="settings_bubbles_not_activated">未激活，点按激活</string>
+    <string name="settings_bubbles_activate_desc">点一次立即发一条气泡通知来激活</string>
     <string name="bubbles_activate_unsupported">当前系统不允许本应用使用气泡，已改用普通通知；审批和回复按钮不受影响</string>
+    <string name="bubbles_activated_toast">气泡已激活</string>
+    <string name="bubble_activation_no_session_body">气泡提醒已开启；连接网关并打开一个对话后就会显示气泡</string>
     <string name="title_activity_bubble">对话</string>
 
     <!-- 常驻「对话窗口」气泡：有气泡授权时默认存在，和临时提醒气泡不同，不随审批结束消失 -->

@@ -59,6 +59,8 @@ class BubbleActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val runtime = GatewayRuntime.get(this)
+        // 气泡窗口是否展开：展开中切会话要在原通知上原地更新，不能撤旧建新（见 GatewayService）。
+        runtime.setBubbleWindowOpen(true)
         val sessionId = intent?.getStringExtra(GatewayService.EXTRA_SESSION_ID)
             ?.takeIf { it.isNotBlank() }
             ?: intent?.data?.lastPathSegment?.takeIf { it.isNotBlank() }
@@ -73,6 +75,11 @@ class BubbleActivity : ComponentActivity() {
                 BubbleConversation(sessionId)
             }
         }
+    }
+
+    override fun onDestroy() {
+        GatewayRuntime.get(this).setBubbleWindowOpen(false)
+        super.onDestroy()
     }
 }
 
@@ -92,11 +99,14 @@ private fun BubbleConversation(sessionId: String?) {
 
     LaunchedEffect(sessionId, connection.isOnline) {
         if (sessionId == null) return@LaunchedEffect
-        // 每次连上/重连都重新请求一次：ChatScreen 消费后才会真正切到目标会话。
-        runtime.requestOpenSession(sessionId)
+        // 只在「还没真正打开过目标会话」时重发请求：气泡里是完整 ChatScreen，用户可能已经
+        // 通过侧边栏切到别的对话了，重连时再按启动时的 sessionId 请求会把用户拽回去。
         if (!connection.isOnline) {
             GatewayService.start(context)
             runtime.connectLast()
+        }
+        if (!initialReady && repository.selectedSessionId.value != sessionId) {
+            runtime.requestOpenSession(sessionId)
         }
     }
     LaunchedEffect(sessionId) {

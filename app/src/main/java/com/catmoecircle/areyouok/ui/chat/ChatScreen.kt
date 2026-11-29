@@ -1,13 +1,9 @@
 package com.catmoecircle.areyouok.ui.chat
 
 import android.Manifest
-import android.app.NotificationManager
 import android.content.Context
-import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
-import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -285,7 +281,10 @@ fun ChatScreen(modifier: Modifier = Modifier) {
     }
     // 通知气泡：在设置页里开关；是否以气泡显示由系统决定。
     var bubbleEnabled by remember { mutableStateOf(runtime.settings.bubbleNotificationsEnabled) }
-    var bubblesAllowed by remember { mutableStateOf(areNotificationBubblesAllowed(context)) }
+    // 这个 ChatScreen 是否跑在气泡窗口里。气泡里的 ON_RESUME 不能再刷新通知：
+    // 重发常驻气泡通知会让系统销毁当前气泡窗口再建一个，表现为「气泡一出现就被销毁」。
+    val isBubbleHost = context is android.app.Activity &&
+        context::class.java.name == "com.catmoecircle.areyouok.ui.gateway.BubbleActivity"
     // 记录是否已经在设置页点过授权：第一次被拒只提示，再次被拒（系统不再弹窗）才兜底去系统设置。
     var permissionDeniedOnce by rememberSaveable { mutableStateOf(false) }
     var knownDevices by remember { mutableStateOf(runtime.settings.recent()) }
@@ -296,22 +295,30 @@ fun ChatScreen(modifier: Modifier = Modifier) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 notificationPermissionGranted = isNotificationPermissionGranted(context)
-                // 用户可能刚从系统气泡设置页回来：重算气泡状态并让通知按新开关重发。
-                bubblesAllowed = areNotificationBubblesAllowed(context)
-                GatewayService.refreshNotifications(context)
+                // 用户可能刚从系统设置回来：通知按当前开关重发一次。
+                // 气泡窗口里跳过：重发常驻气泡通知会销毁当前气泡，形成「一出现就没」的循环。
+                if (!isBubbleHost) GatewayService.refreshNotifications(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    /** 开启气泡提醒：写开关、刷新通知；系统没允许气泡时把用户带到系统设置页。 */
+    /**
+     * 开启气泡提醒并立即激活气泡：让前台服务按气泡格式发一条通知，点完即完成。
+     *
+     * 各设备的气泡行为本就不同（系统允许就显示气泡，不允许就退回普通通知），不再引导用户
+     * 去系统设置里调整，也不在界面上标「已激活 / 未激活」。
+     */
     fun enableBubbleAlerts() {
         runtime.settings.bubbleNotificationsEnabled = true
         bubbleEnabled = true
-        GatewayService.refreshNotifications(context)
-        bubblesAllowed = areNotificationBubblesAllowed(context)
-        if (!bubblesAllowed) openBubbleSettings(context)
+        GatewayService.activateBubble(context)
+        Toast.makeText(
+            context,
+            context.getString(R.string.bubbles_activated_toast),
+            Toast.LENGTH_SHORT,
+        ).show()
     }
 
     // 首启拒绝通知权限后，用户仍可在设置页重新授权：这里再申请一次。
@@ -654,7 +661,6 @@ fun ChatScreen(modifier: Modifier = Modifier) {
             },
             onSetTeamEnabled = { enabled -> repository.setTeamEnabled(enabled) },
             bubbleEnabled = bubbleEnabled,
-            bubblesAllowed = bubblesAllowed,
             onBubbleChange = { enabled ->
                 if (enabled) {
                     enableBubbleAlerts()
@@ -739,7 +745,6 @@ fun ChatScreen(modifier: Modifier = Modifier) {
                 notifyCompletion = notifyCompletion,
                 notificationPermissionGranted = notificationPermissionGranted,
                 bubbleEnabled = bubbleEnabled,
-                bubblesAllowed = bubblesAllowed,
                 workStepDisplay = workStepDisplay,
                 workStepCollapseTiming = workStepCollapseTiming,
                 workStepFoldedReplies = workStepFoldedReplies,
@@ -936,8 +941,6 @@ fun ChatScreenContent(
     onTranslationTargetChange: (String) -> Unit = {},
     /** 通知气泡开关（设置页）。 */
     bubbleEnabled: Boolean = false,
-    /** 系统是否允许本应用使用气泡通知。 */
-    bubblesAllowed: Boolean = false,
     onBubbleChange: (Boolean) -> Unit = {},
     onRequestBubbleSettings: () -> Unit = {},
     /** 按需取图（图片只按链接预览，不落盘）；null 时不加载图片。 */
@@ -1954,60 +1957,8 @@ private fun permissionDescription(option: PermissionOption): String? = when (opt
     else -> option.description
 }
 
-/**
- * 「审批与提问」渠道此刻是否允许气泡（渠道开关 + 系统对该应用的气泡总开关）。
- *
- * 气泡走系统通知，不需要悬浮窗权限；用户关掉时通知照常显示，只是不冒气泡。
- */
-@Suppress("DEPRECATION")
-private fun areNotificationBubblesAllowed(context: Context): Boolean {
-    val manager = context.getSystemService(NotificationManager::class.java) ?: return false
-    val channelAllows = manager.getNotificationChannel(GatewayChannels.INTERVENTIONS)?.canBubble() == true
-    return channelAllows || manager.areBubblesAllowed()
-}
-
-/** 打开系统的「气泡」设置页；MIUI 走它自己的气泡通知页，打不开时回退到通知设置 / 应用详情页。 */
-private fun openBubbleSettings(context: Context) {
-    if (isMiuiDevice() && openMiuiBubbleSettings(context)) return
-    val bubbleIntent = Intent(Settings.ACTION_APP_NOTIFICATION_BUBBLE_SETTINGS)
-        .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    runCatching { context.startActivity(bubbleIntent) }.onFailure {
-        runCatching {
-            context.startActivity(
-                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                    .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-            )
-        }.onFailure {
-            runCatching {
-                context.startActivity(
-                    Intent(
-                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                        Uri.fromParts("package", context.packageName, null),
-                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                )
-            }
-        }
-    }
-}
-
 /** 是否 MIUI / HyperOS：「气泡通知」与「后台弹出界面」都是 MIUI 专属页面。 */
 private fun isMiuiDevice(): Boolean = Build.MANUFACTURER.equals("Xiaomi", ignoreCase = true)
-
-/**
- * 打开 MIUI 的「气泡通知」设置页。
- *
- * HyperOS 上标准的 `ACTION_APP_NOTIFICATION_BUBBLE_SETTINGS` 没有对应页面（直接抛
- * ActivityNotFound），但 securitycenter 里有系统自己的气泡通知页。
- */
-private fun openMiuiBubbleSettings(context: Context): Boolean = runCatching {
-    context.startActivity(
-        Intent()
-            .setClassName("com.miui.securitycenter", "com.miui.bubbles.settings.BubbleSettingsActivity")
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-    )
-}.isSuccess
 
 /** Android 13+ 需要 POST_NOTIFICATIONS 权限；更早版本默认允许。 */
 private fun isNotificationPermissionGranted(context: Context): Boolean {

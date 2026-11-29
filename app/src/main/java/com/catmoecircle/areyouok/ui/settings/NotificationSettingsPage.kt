@@ -3,7 +3,6 @@ package com.catmoecircle.areyouok.ui.settings
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -42,7 +41,6 @@ internal fun SettingsNotificationPage(
     notifyCompletion: Boolean,
     permissionGranted: Boolean,
     bubbleEnabled: Boolean,
-    bubblesAllowed: Boolean,
     backgroundPopupSupported: Boolean,
     onNotificationsChange: (Boolean) -> Unit,
     onApprovalsChange: (Boolean) -> Unit,
@@ -74,24 +72,12 @@ internal fun SettingsNotificationPage(
                 enter = expandVertically(),
                 exit = shrinkVertically(),
             ) {
-                Column {
-                    SettingsNavRow(
-                        icon = if (bubbleEnabled && bubblesAllowed) {
-                            MiuixIcons.Regular.Unlock
-                        } else {
-                            MiuixIcons.Regular.Lock
-                        },
-                        title = stringResource(R.string.settings_bubbles_activate_title),
-                        description = stringResource(R.string.settings_bubbles_activate_desc),
-                        value = if (bubbleEnabled && bubblesAllowed) {
-                            stringResource(R.string.settings_bubbles_activated)
-                        } else {
-                            stringResource(R.string.settings_bubbles_not_activated)
-                        },
-                        valueColor = if (bubbleEnabled && bubblesAllowed) null else colorScheme.error,
-                        onClick = onRequestBubbleSettings,
-                    )
-                }
+                SettingsNavRow(
+                    icon = MiuixIcons.Regular.Settings,
+                    title = stringResource(R.string.settings_bubbles_activate_title),
+                    description = stringResource(R.string.settings_bubbles_activate_desc),
+                    onClick = onRequestBubbleSettings,
+                )
             }
         }
 

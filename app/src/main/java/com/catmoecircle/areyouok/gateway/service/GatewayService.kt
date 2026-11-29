@@ -78,8 +78,9 @@ class GatewayService : Service() {
     /** 常驻对话气泡上次写入的内容签名，避免流式 delta 让它反复重发。 */
     private var conversationSignature: String? = null
 
-    /** 切对话后补发的刷新任务（新切换会取消上一次，避免连点会话时堆积）。 */
+    /** 切会话时「撤旧气泡 → 建新气泡」之间的延时任务。 */
     private var conversationPostJob: Job? = null
+
 
     override fun onCreate() {
         super.onCreate()
@@ -141,6 +142,7 @@ class GatewayService : Service() {
             }
             ACTION_CONNECT -> runtime.reconnect()
             ACTION_REFRESH -> refreshInterventionNotifications()
+            ACTION_ACTIVATE_BUBBLE -> activateBubbleForUser()
         }
         return START_STICKY
     }
@@ -215,16 +217,7 @@ class GatewayService : Service() {
     ): NotificationCompat.BubbleMetadata? {
         if (!withBubble) return null
         val session = sessionId?.takeIf { it.isNotBlank() } ?: return null
-        val intent = Intent(this, BubbleActivity::class.java)
-            .setAction(Intent.ACTION_VIEW)
-            .setData(NotificationConversations.contentUri(session))
-            .putExtra(EXTRA_SESSION_ID, session)
-        val pending = PendingIntent.getActivity(
-            this,
-            BUBBLE_REQUEST_BASE + notificationId,
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
-        )
+        val pending = bubblePendingIntent(session, notificationId)
         return NotificationCompat.BubbleMetadata.Builder(
             pending,
             IconCompat.createWithResource(this, R.drawable.ic_bubble_gateway),
@@ -233,6 +226,24 @@ class GatewayService : Service() {
             .setAutoExpandBubble(false)
             .setSuppressNotification(false)
             .build()
+    }
+
+    /**
+     * 气泡 Activity 的 PendingIntent，同时用作通知正文的 contentIntent。
+     *
+     * requestCode 与 [bubbleMetadata] 保持一致，通知原地更新时系统复用同一个 PendingIntent。
+     */
+    private fun bubblePendingIntent(session: String, notificationId: Int): PendingIntent {
+        val intent = Intent(this, BubbleActivity::class.java)
+            .setAction(Intent.ACTION_VIEW)
+            .setData(NotificationConversations.contentUri(session))
+            .putExtra(EXTRA_SESSION_ID, session)
+        return PendingIntent.getActivity(
+            this,
+            BUBBLE_REQUEST_BASE + notificationId,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
+        )
     }
 
     /**
@@ -399,13 +410,15 @@ class GatewayService : Service() {
     )
 
     /**
-     * 同步「对话窗口气泡」：气泡授权开着时，当前选中的对话始终有一个气泡入口。
+     * 同步「对话窗口气泡」：气泡开关开着时，当前选中的对话始终有一个气泡入口。
      *
      * 它和审批 / 提问 / 完成那类**临时气泡**分开：临时气泡随事件来去，这个只跟着
      * 「当前对话」走——切对话换标题、跑起来显示运行中、结束后显示最后一条消息。
      * 系统那边它同样是一条通知，通知栏里也能看到，点一下回到对话。
+     *
+     * [force] 跳过内容签名比对（设置页点「激活气泡」时用，保证立刻重发一次）。
      */
-    private fun syncConversationBubble(state: ConversationBubbleState) {
+    private fun syncConversationBubble(state: ConversationBubbleState, force: Boolean = false) {
         if (!foregroundStarted) return
         // 有待处理操作时，气泡优先指向「需要你处理的那个对话」：点气泡就是打开那个对话去授权/回答，
         // 不再为每次审批单独冒一个临时气泡（气泡只保留「对话窗口」这一种）。
@@ -413,7 +426,12 @@ class GatewayService : Service() {
         val pendingAction = state.pending.firstOrNull { it.sessionId == selected }
             ?: state.pending.firstOrNull()
         val sessionId = pendingAction?.sessionId?.takeIf { it.isNotBlank() } ?: selected
-        if (sessionId == null || !canUseBubbles() || !canPostNotifications() || !systemAllowsBubbles()) {
+        // 不预判 systemAllowsBubbles()：只要开关开着就按气泡格式发，由系统决定显示方式。
+        // 之前在这里预判并在「不允许」时 cancelConversationBubble()——HyperOS 上应用级
+        // 气泡授权要等系统真正放行才变 true，于是激活时 force 发出的气泡会被下一个
+        // 流事件走非 force 路径立刻撤掉，表现为「气泡一出现就被销毁」，开关也永远
+        // 无法持久生效。ROM 吞通知的兜底统一由 [postNotification] 处理。
+        if (sessionId == null || !canUseBubbles() || !canPostNotifications()) {
             cancelConversationBubble()
             return
         }
@@ -448,58 +466,85 @@ class GatewayService : Service() {
             else -> getString(R.string.bubble_conversation_idle)
         }
         // 流式 delta 会不停改 text，但消息 id 不变：只在「换会话 / 换标题 / 运行状态 / 新消息」时重发，
-        // 避免气泡跟着每个 token 闪。
+        // 避免气泡跟着每个 token 闪。signature 已包含 sessionId，不需要再比对当前气泡指向。
         val signature = "$sessionId|$title|${state.running}|${last?.id ?: ""}|${pendingAction?.eventId ?: ""}"
-        if (signature == conversationSignature && conversationBubble?.first == sessionId) return
+        if (!force && signature == conversationSignature) return
         conversationSignature = signature
 
-        // 固定通知 id：切对话时原地更新这一条通知，不去「撤掉旧气泡 + 新建新气泡」。
-        // MIUI 的气泡窗口在短时间内先移除再新增时会留下一块空白区域，要等用户点一下、
-        // 收起一次气泡才重绘；原地更新就不会触发这套移除/新增流程。
+        // 切会话 = 换了一条对话。两种处理，取决于气泡窗口是否展开：
+        // - 窗口展开中（用户正从气泡里的侧边栏切对话）：必须**原地更新**当前通知——
+        //   气泡窗口锚定在发布它的通知上，撤掉通知窗口会被系统连根收起。原地换上新的
+        //   shortcutId / Person / PendingIntent，窗口不收，内容直接变成新对话。
+        // - 窗口没展开（在 App 里切对话）：走「撤旧 → 隔一小段建新」。每条会话用各自的
+        //   短 id，避免在同一条通知上换身份——HyperOS 上「原地换身份」会让气泡刚建就
+        //   卡在空白 / 随即消失，撤旧建新是 ROM 认可的语义。
         val previousSession = conversationBubble?.first
         val sessionChanged = previousSession != null && previousSession != sessionId
-        val notificationId = conversationNotificationId()
-        conversationBubble = sessionId to notificationId
-
-        fun postBubble() {
+        val inBubbleWindow = runtime.bubbleWindowOpen
+        val notificationId = if (sessionChanged && inBubbleWindow) {
+            // 原地更新：沿用旧通知 id，窗口才能留在原地。
+            previousSession?.let { conversationNotificationId(it) } ?: CONVERSATION_NOTIFICATION_ID
+        } else {
+            conversationNotificationId(sessionId)
+        }
+        val buildBubble: (Boolean) -> Notification = { withBubble ->
             val builder = NotificationCompat.Builder(this, bubbleChannel(GatewayChannels.CONVERSATION))
                 .setSmallIcon(R.drawable.ic_stat_gateway)
                 .setContentTitle(title)
                 .setContentText(text)
                 .setSubText(getString(R.string.bubble_conversation_subtitle))
-                .setContentIntent(openAppPendingIntent(sessionId, openAppRequestCode(notificationId)))
+                // 气泡展开时点正文落在气泡自己（BubbleActivity）里，而不是把 MainActivity
+                // 拉到前台——后者会触发 ChatScreen 的 ON_RESUME 刷新通知，重发又销毁气泡。
+                .setContentIntent(bubblePendingIntent(sessionId, notificationId))
                 .setAutoCancel(false)
                 .setOnlyAlertOnce(true)
                 .setSilent(true)
                 .setCategory(NotificationCompat.CATEGORY_MESSAGE)
                 .setPriority(NotificationCompat.PRIORITY_LOW)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            bubbleMetadata(sessionId, notificationId, true)?.let(builder::setBubbleMetadata)
-            applyConversation(builder, sessionId, title, text, withBubble = true)
-            runCatching { notificationManager.notify(notificationId, builder.build()) }
-        }
-        postBubble()
-
-        // 切对话后再补一次内容相同的更新：HyperOS 上气泡窗口偶尔不跟着这次更新重绘，
-        // 表现为气泡图标/面板那块是空白，点一下才恢复；第二次 notify 能把窗口刷出来。
-        conversationPostJob?.cancel()
-        if (sessionChanged) {
-            conversationPostJob = scope.launch {
-                delay(CONVERSATION_BUBBLE_REFRESH_DELAY_MS)
-                postBubble()
+            if (withBubble) {
+                bubbleMetadata(sessionId, notificationId, true)?.let(builder::setBubbleMetadata)
+                applyConversation(builder, sessionId, title, body = text, withBubble = true)
             }
+            builder.build()
         }
+        if (sessionChanged && !inBubbleWindow) {
+            // 窗口没展开：先撤旧气泡，隔一小段再建新的——让系统完成移除，避免新旧在同一次
+            // 刷新里打架，也避免切换期间别的通知更新把刚建的气泡盖掉。
+            // 不走 cancelConversationBubble()：它会把 signature 一并清空，导致下一个流事件
+            // 立刻走「非切换」路径把新气泡提前发出，切换语义就丢了。
+            conversationPostJob?.cancel()
+            conversationBubble?.let { (_, id) ->
+                if (id != notificationId) runCatching { notificationManager.cancel(id) }
+            }
+            conversationBubble = null
+            conversationPostJob = scope.launch {
+                delay(CONVERSATION_BUBBLE_SWITCH_DELAY_MS)
+                // 期间若又切了会话 / 关了开关，由更新后的流程接管，这里不再发。
+                if (conversationBubble == null && canUseBubbles() && canPostNotifications()) {
+                    conversationBubble = sessionId to notificationId
+                    // ROM 未允许气泡时 2 秒后补普通通知兜底（见 [postNotification]）。
+                    postNotification(notificationId, withBubble = true, buildBubble)
+                }
+            }
+            return
+        }
+        // 窗口展开中的切换（原地换身份）或同会话刷新：直接 notify。
+        conversationBubble = sessionId to notificationId
+        // 按「气泡格式」发出；ROM 未允许气泡时由 [postNotification] 补普通通知兜底。
+        postNotification(notificationId, withBubble = true, buildBubble)
     }
 
     /** 撤掉常驻对话气泡（关气泡开关 / 断通知权限 / 没有选中会话时）。 */
     private fun cancelConversationBubble() {
+        conversationPostJob?.cancel()
         conversationBubble?.let { (_, id) -> runCatching { notificationManager.cancel(id) } }
         conversationBubble = null
         conversationSignature = null
     }
 
     /** 用当前仓库状态重算一次常驻气泡（设置页改开关后由 refresh 触发）。 */
-    private fun refreshConversationBubble() {
+    private fun refreshConversationBubble(force: Boolean = false) {
         val repository = runtime.repository
         syncConversationBubble(
             ConversationBubbleState(
@@ -509,7 +554,46 @@ class GatewayService : Service() {
                 messages = repository.messages.value,
                 pending = repository.pendingInterventions.value,
             ),
+            force = force,
         )
+    }
+
+    /**
+     * 设置页点「激活气泡」：立即发一条气泡通知来激活，而不是把用户甩到系统气泡设置页。
+     *
+     * 以前这里由 UI 直接跳 `ACTION_APP_NOTIFICATION_BUBBLE_SETTINGS` / MIUI 气泡页，用户
+     * 点一下就被带出 App、又看不到任何效果。改成先真正发一条气泡格式的通知：
+     * - 系统已允许气泡：当前对话的气泡立刻出现（等于激活成功）；
+     * - 系统未允许：ROM 会吞掉这条带气泡的通知，[postNotification] 2 秒后补发普通通知，
+     *   用户至少能在通知栏看到「气泡提醒已开启」这样的消息，再由 UI 提示去系统开启。
+     */
+    private fun activateBubbleForUser() {
+        if (!canPostNotifications()) return
+        val repository = runtime.repository
+        val hasSession = repository.selectedSessionId.value?.isNotBlank() == true ||
+            repository.pendingInterventions.value.any { it.sessionId?.isNotBlank() == true }
+        if (hasSession) {
+            // force 跳过内容签名比对，保证立刻重发一次（气泡已随服务启动注册，这里只是补触发）。
+            refreshConversationBubble(force = true)
+            return
+        }
+        // 还没有任何会话：没有可挂气泡的对话，发一条临时普通通知说明开关已生效。
+        postNotification(BUBBLE_ACTIVATION_NOTIFICATION_ID, withBubble = false) {
+            NotificationCompat.Builder(this, GatewayChannels.CONVERSATION)
+                .setSmallIcon(R.drawable.ic_stat_gateway)
+                .setContentTitle(getString(R.string.bubbles_activated_toast))
+                .setContentText(getString(R.string.bubble_activation_no_session_body))
+                .setContentIntent(
+                    openAppPendingIntent(
+                        requestCode = openAppRequestCode(BUBBLE_ACTIVATION_NOTIFICATION_ID),
+                    ),
+                )
+                .setAutoCancel(true)
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .build()
+        }
     }
 
     /**
@@ -528,14 +612,6 @@ class GatewayService : Service() {
             sessionIds = repository.sessions.value.map { it.id },
         )
         NotificationConversations.prune(this, keep)
-    }
-
-    /** 系统是否真的允许本应用显示气泡：渠道「允许气泡」或应用级气泡授权任一成立。 */
-    @Suppress("DEPRECATION") // areBubblesAllowed() 在 API 36 标记弃用，但仍是唯一能读到应用级气泡开关的入口。
-    private fun systemAllowsBubbles(): Boolean {
-        val manager = getSystemService(NotificationManager::class.java) ?: return false
-        val channelAllows = manager.getNotificationChannel(GatewayChannels.CONVERSATION)?.canBubble() == true
-        return channelAllows || manager.areBubblesAllowed()
     }
 
     /** 撤掉所有「任务完成」临时提醒（用户回到 App 后它们已经没用了）。 */
@@ -852,8 +928,14 @@ class GatewayService : Service() {
     private fun taskNotificationId(sessionId: String): Int =
         TASK_NOTIFICATION_BASE + (sessionId.hashCode() and 0x03FF)
 
-    /** 常驻对话气泡的通知 id：始终是同一条通知，切对话只改内容，不新增/移除气泡。 */
-    private fun conversationNotificationId(): Int = CONVERSATION_NOTIFICATION_ID
+    /**
+     * 常驻对话气泡的通知 id：按会话固定。
+     *
+     * 切会话时旧 id 撤销、新 id 新建，系统看到的是「一条对话的气泡消失、另一条出现」，
+     * 而不是「同一条气泡通知原地换身份」——后者在 HyperOS 上会让气泡刚建就被销毁。
+     */
+    private fun conversationNotificationId(sessionId: String): Int =
+        CONVERSATION_NOTIFICATION_ID + (sessionId.hashCode() and 0x1F)
 
     companion object {
         private const val TAG = "GatewayService"
@@ -862,6 +944,7 @@ class GatewayService : Service() {
         const val ACTION_DISCONNECT = "com.catmoecircle.areyouok.gateway.action.DISCONNECT"
         const val ACTION_ANSWER = "com.catmoecircle.areyouok.gateway.action.ANSWER"
         const val ACTION_REFRESH = "com.catmoecircle.areyouok.gateway.action.REFRESH_NOTIFICATIONS"
+        const val ACTION_ACTIVATE_BUBBLE = "com.catmoecircle.areyouok.gateway.action.ACTIVATE_BUBBLE"
         const val ACTION_QUICK_REPLY = "com.catmoecircle.areyouok.gateway.action.QUICK_REPLY"
         const val ACTION_QUICK_ANSWER = "com.catmoecircle.areyouok.gateway.action.QUICK_ANSWER"
         const val EXTRA_EVENT_ID = "eventId"
@@ -875,12 +958,16 @@ class GatewayService : Service() {
         /** RemoteInput 的结果键：通知栏里输入的文字由系统挂在收到的 Intent 上。 */
         private const val REPLY_RESULT_KEY = "gateway.reply"
 
-        // 通知 id 区间互不重叠：审批/提问 2000–3023，任务完成 4000–5023，对话气泡固定 6425。
+        // 通知 id 区间互不重叠：审批/提问 2000–3023，任务完成 4000–5023，对话气泡固定 6425，
+        // 激活气泡的说明通知固定 6426。
         private const val INTERVENTION_NOTIFICATION_BASE = 2000
         private const val TASK_NOTIFICATION_BASE = 4000
 
         /** 常驻对话气泡的固定通知 id（不随会话变化，切对话原地更新）。 */
         private const val CONVERSATION_NOTIFICATION_ID = 6425
+
+        /** 没有会话时「激活气泡」发的说明通知 id。 */
+        private const val BUBBLE_ACTIVATION_NOTIFICATION_ID = 6426
 
         // PendingIntent 相等性不看 extras，用「通知 id + 固定偏移」保证每个通知独立。
         private const val OPEN_APP_REQUEST_BASE = 10_000
@@ -890,8 +977,8 @@ class GatewayService : Service() {
         /** 带气泡发通知后等多久去确认它没被 ROM 吞掉（HyperOS 实测几十毫秒内移除）。 */
         private const val BUBBLE_FALLBACK_DELAY_MS = 2_000L
 
-        /** 切对话后补一次气泡刷新，避免 HyperOS 的气泡窗口停在空白态。 */
-        private const val CONVERSATION_BUBBLE_REFRESH_DELAY_MS = 700L
+        /** 切会话时撤掉旧气泡后，隔多久再建新气泡（给系统完成移除的时间）。 */
+        private const val CONVERSATION_BUBBLE_SWITCH_DELAY_MS = 350L
 
         /** 气泡展开时的目标高度（dp）：参照官方示例。 */
         private const val BUBBLE_DESIRED_HEIGHT_DP = 600
