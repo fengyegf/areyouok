@@ -123,7 +123,7 @@ private val ScrollToBottomClearance = 104.dp
 /**
  * 会话消息时间线。
  *
- * - user：右对齐气泡（纯文本，保留换行）；
+ * - user：右对齐气泡（纯文本，保留换行；长按可选中复制，和助手正文一致）；
  * - thinking：思考链折叠行（默认收起，流式时显示「思考中…」）；
  * - assistant：左对齐 Markdown 正文，始终作为普通消息展示；
  * - tool：按 [WorkStepDisplay] 渲染工作步骤折叠行；
@@ -562,16 +562,20 @@ private fun UserBubble(message: ChatMessage) {
             )
         }
         if (message.text.isNotBlank()) {
-            Text(
-                text = message.text,
-                color = colorScheme.onSurface,
-                fontSize = 15.sp,
-                lineHeight = 22.sp,
-                modifier = Modifier
-                    .clip(UserBubbleShape)
-                    .background(colorScheme.primary.copy(alpha = if (message.pending) 0.10f else 0.16f))
-                    .padding(horizontal = 14.dp, vertical = 9.dp),
-            )
+            // 自己发的气泡也要能复制：和助手正文一样套 SelectionContainer，
+            // 长按选中后走系统文本选择工具条复制。
+            SelectionContainer {
+                Text(
+                    text = message.text,
+                    color = colorScheme.onSurface,
+                    fontSize = 15.sp,
+                    lineHeight = 22.sp,
+                    modifier = Modifier
+                        .clip(UserBubbleShape)
+                        .background(colorScheme.primary.copy(alpha = if (message.pending) 0.10f else 0.16f))
+                        .padding(horizontal = 14.dp, vertical = 9.dp),
+                )
+            }
         }
     }
 }
