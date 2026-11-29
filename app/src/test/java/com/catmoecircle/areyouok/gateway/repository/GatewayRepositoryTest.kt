@@ -787,6 +787,84 @@ class GatewayRepositoryTest {
     }
 
     @Test
+    fun `new chat shows the team switch as soon as the gateway reports its projections`() = runTest {
+        // 线上现象：新对话里没有「启用智能体团队协作」。`POST /v1/sessions` 只回
+        // sessionId，投影（含 agentTeam）要等列表刷新或下一帧 session.updated；
+        // 新建后必须立刻把投影补齐，否则团队行永远不出现。
+        val transport = FakeTransport().apply {
+            fakeApi.sessions = listOf(SessionSummary(id = "s1", title = "旧会话"))
+            fakeApi.createSessionResponse = com.catmoecircle.areyouok.gateway.protocol.CreateSessionResponse(
+                ok = true,
+                sessionId = "s-new",
+            )
+        }
+        val testScope = scope(StandardTestDispatcher(testScheduler))
+        val repository = GatewayRepository(transport, testScope)
+        repository.connect(endpoint)
+        advanceUntilIdle()
+
+        // 网关随后才把这条会话（带 agentTeam 投影）放进列表。
+        transport.fakeApi.sessions = listOf(
+            SessionSummary(id = "s1", title = "旧会话"),
+            sessionWithAgentTeam(id = "s-new", enabled = true),
+        )
+
+        repository.createSession()
+        advanceUntilIdle()
+
+        val created = repository.sessions.value.first { it.id == "s-new" }
+        assertEquals(true, created.teamEnabled)
+        testScope.cancel()
+    }
+
+    @Test
+    fun `session updated events keep the projections they carry`() = runTest {
+        // session.updated 的增量只带变化过的 key；整块丢掉会让「智能体团队协作」
+        // 这类只由投影驱动的开关从会话里消失。
+        val transport = FakeTransport().apply {
+            fakeApi.sessions = listOf(SessionSummary(id = "s1", title = "会话一"))
+        }
+        val testScope = scope(StandardTestDispatcher(testScheduler))
+        val repository = GatewayRepository(transport, testScope)
+        repository.connect(endpoint)
+        advanceUntilIdle()
+
+        transport.emitEvent(
+            seq = 10,
+            kind = "session.updated",
+            data = buildJsonObject {
+                put("sessionId", "s1")
+                put(
+                    "summary",
+                    buildJsonObject {
+                        put("sessionId", "s1")
+                        put(
+                            "projections",
+                            buildJsonObject {
+                                put("kind", "sequenced")
+                                put("asOfSeq", 10)
+                                put(
+                                    "values",
+                                    buildJsonObject {
+                                        put(
+                                            "agentTeam",
+                                            buildJsonObject { put("enabled", true) },
+                                        )
+                                    },
+                                )
+                            },
+                        )
+                    },
+                )
+            },
+        )
+        advanceUntilIdle()
+
+        assertEquals(true, repository.sessions.value.single().teamEnabled)
+        testScope.cancel()
+    }
+
+    @Test
     fun `new chat without workspace lands in the default workspace`() = runTest {
         // 侧边栏底部「新对话」没有显式项目：应落到 DSH 默认工作区，
         // 而不是先在「聊天」里冒出来再跳走。
@@ -1049,6 +1127,10 @@ class GatewayRepositoryTest {
             ),
         )
     }
+
+    /** 指定 id 的根会话 + `agentTeam` 投影（新建对话补投影的用例用）。 */
+    private fun sessionWithAgentTeam(id: String, enabled: Boolean): SessionSummary =
+        sessionWithAgentTeam(enabled).copy(id = id)
 
     /** 在后台收集 notices（SharedFlow 没有 replay，必须在动作前开始收集）。 */
     private fun TestScope.watchNotices(repository: GatewayRepository): List<GatewayNotice> {

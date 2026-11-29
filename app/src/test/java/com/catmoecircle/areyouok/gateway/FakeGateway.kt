@@ -4,6 +4,8 @@ import com.catmoecircle.areyouok.gateway.protocol.ClientCertCaResponse
 import com.catmoecircle.areyouok.gateway.protocol.ClientCertEnrollResponse
 import com.catmoecircle.areyouok.gateway.protocol.CreateSessionResponse
 import com.catmoecircle.areyouok.gateway.protocol.EventsPage
+import com.catmoecircle.areyouok.gateway.protocol.GoalAction
+import com.catmoecircle.areyouok.gateway.protocol.GoalActionResponse
 import com.catmoecircle.areyouok.gateway.protocol.HealthResponse
 import com.catmoecircle.areyouok.gateway.protocol.Intervention
 import com.catmoecircle.areyouok.gateway.protocol.MessagesPage
@@ -14,6 +16,7 @@ import com.catmoecircle.areyouok.gateway.protocol.PermissionCatalog
 import com.catmoecircle.areyouok.gateway.protocol.PermissionResult
 import com.catmoecircle.areyouok.gateway.protocol.SetTeamEnabledResponse
 import com.catmoecircle.areyouok.gateway.protocol.SessionState
+import com.catmoecircle.areyouok.gateway.protocol.SessionGoal
 import com.catmoecircle.areyouok.gateway.protocol.SessionSummary
 import com.catmoecircle.areyouok.gateway.protocol.TeamActivity
 import com.catmoecircle.areyouok.gateway.protocol.Topics
@@ -122,6 +125,15 @@ class FakeGatewayApi : GatewayApi {
     val selectedPermissions = mutableListOf<Pair<String, String>>()
     /** 每次 `POST /v1/sessions/{id}/team` 的入参：(sessionId, enabled)。 */
     val teamRequests = mutableListOf<Pair<String, Boolean>>()
+
+    /** 每次 `POST /v1/sessions/{id}/goal` 的入参：(sessionId, action, objective)。 */
+    val goalRequests = mutableListOf<Triple<String, GoalAction, String?>>()
+
+    /** goal 端点的固定应答；null 时按请求动作回显一个合理的 `GoalView`。 */
+    var goalActionResponse: GoalActionResponse? = null
+
+    /** 只在 goal 请求时抛的失败注入（模拟旧网关 unsupported / 网络失败）。 */
+    var goalActionError: Throwable? = null
 
     /** `GET /v1/sessions/{id}/activity` 的应答（默认空活动）。 */
     var teamActivity = TeamActivity()
@@ -242,6 +254,33 @@ class FakeGatewayApi : GatewayApi {
         teamActivityRequests += sessionId
         teamActivityError?.let { throw it }
         return teamActivity
+    }
+
+    override suspend fun goalAction(
+        sessionId: String,
+        action: GoalAction,
+        objective: String?,
+    ): GoalActionResponse {
+        maybeThrow()
+        goalActionError?.let { throw it }
+        goalRequests += Triple(sessionId, action, objective)
+        goalActionResponse?.let { return it }
+        // 默认按请求动作回显：edit 用新 objective，pause/resume 切 phase，clear 返回 null。
+        val goal = when (action) {
+            GoalAction.CLEAR -> null
+            else -> SessionGoal(
+                id = "goal-1",
+                revision = 2,
+                objective = objective ?: "原目标",
+                phase = when (action) {
+                    GoalAction.PAUSE -> SessionGoal.PHASE_PAUSED
+                    GoalAction.RESUME -> SessionGoal.PHASE_ACTIVE
+                    else -> SessionGoal.PHASE_ACTIVE
+                },
+                maxGoalRounds = 12,
+            )
+        }
+        return GoalActionResponse(ok = true, sessionId = sessionId, goal = goal)
     }
 
     override suspend fun interventions(status: String): List<Intervention> {

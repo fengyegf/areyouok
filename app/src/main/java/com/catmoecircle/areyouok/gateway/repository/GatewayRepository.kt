@@ -4,6 +4,7 @@ import com.catmoecircle.areyouok.gateway.protocol.ActivitySubagent
 import com.catmoecircle.areyouok.gateway.protocol.EventFrame
 import com.catmoecircle.areyouok.gateway.protocol.EventKind
 import com.catmoecircle.areyouok.gateway.protocol.GatewayJson
+import com.catmoecircle.areyouok.gateway.protocol.GoalAction
 import com.catmoecircle.areyouok.gateway.protocol.Intervention
 import com.catmoecircle.areyouok.gateway.protocol.InterventionAnswer
 import com.catmoecircle.areyouok.gateway.protocol.Message
@@ -25,8 +26,10 @@ import com.catmoecircle.areyouok.gateway.protocol.Workspace
 import com.catmoecircle.areyouok.gateway.protocol.bool
 import com.catmoecircle.areyouok.gateway.protocol.eventKind
 import com.catmoecircle.areyouok.gateway.protocol.long
+import com.catmoecircle.areyouok.gateway.protocol.mergeWith
 import com.catmoecircle.areyouok.gateway.protocol.string
 import com.catmoecircle.areyouok.gateway.protocol.withAgentTeamEnabled
+import com.catmoecircle.areyouok.gateway.protocol.withGoal
 import com.catmoecircle.areyouok.gateway.protocol.withModelSelection
 import com.catmoecircle.areyouok.gateway.protocol.withPermissionPreset
 import com.catmoecircle.areyouok.gateway.transport.GatewayEndpoint
@@ -118,6 +121,15 @@ class GatewayRepository(
 
     private val _sessionRunning = MutableStateFlow(false)
     val sessionRunning: StateFlow<Boolean> = _sessionRunning.asStateFlow()
+
+    /**
+     * 各会话「任务完成后发送」的待发送消息（按会话分组）。
+     *
+     * 运行中用户选「回答完成后追加发送」时先挂在这里，本轮真正结束后再由
+     * [flushPendingMessages] 按加入顺序自动发出；切到别的对话再回来卡片不丢。
+     */
+    private val _pendingMessages = MutableStateFlow<Map<String, List<PendingMessage>>>(emptyMap())
+    val pendingMessages: StateFlow<Map<String, List<PendingMessage>>> = _pendingMessages.asStateFlow()
 
     /** 当前会话在网关里还有更早的历史（分页）；滚动到顶时加载上一页。 */
     private val _hasOlderMessages = MutableStateFlow(false)
@@ -246,6 +258,9 @@ class GatewayRepository(
     private var teamActivityWarnKey: String? = null
 
     private val assembler = MessageAssembler()
+
+    /** 待发送消息 id 单调计数器：本机唯一，避免同毫秒内两条消息撞 id。 */
+    private var pendingMessageSeq = 0L
 
     /**
      * 已作答提问卡片（按会话缓存，LRU 上限）。
@@ -820,6 +835,10 @@ class GatewayRepository(
                     cwd = summary.cwd ?: existing.cwd,
                     // DSH 的 blank 只会 true → false（第一个 turn 之后），不会回退。
                     blank = existing.blank && summary.blank,
+                    // 投影（modelSelection / permissions / agentTeam …）只随
+                    // `session.updated` 增量下发：旧实现整体丢掉，会让「智能体团队协作」
+                    // 这类只由投影决定的开关在会话里彻底消失。
+                    projections = existing.projections.mergeWith(summary.projections),
                 )
             }
         } else {
@@ -880,6 +899,10 @@ class GatewayRepository(
 
         // 结束的会话一定不再 running：界面上那个绿点先落下来（实时事件比快照更新）。
         updateSessionRunning(sessionId, false)
+        // 本轮真正跑完：把该会话排队的「任务完成后发送」按顺序自动发出去。
+        if (_pendingMessages.value[sessionId].orEmpty().isNotEmpty()) {
+            scope.launch { flushPendingMessages(sessionId) }
+        }
         _sessionCompletions.tryEmit(
             SessionCompletion(
                 sessionId = sessionId,
@@ -1097,16 +1120,47 @@ class GatewayRepository(
         // 先切到新会话再入库：新会话此刻还是「空白会话」，只有作为当前选中会话才可见。
         selectSessionInternal(sessionId)
         upsertSession(
-            SessionSummary(
+            response.session ?: SessionSummary(
                 id = sessionId,
                 workspaceId = targetWorkspaceId,
-                title = response.session?.title ?: "新会话",
+                title = "新会话",
                 updatedAt = clock(),
                 agentPreset = response.agentPreset,
                 blank = true,
             ),
         )
+        // 新会话默认没有投影（`POST /v1/sessions` 只回 sessionId）：拉一次列表把
+        // 投影补齐，否则「智能体团队协作」这类只有投影才有的行在新对话里根本不显示。
+        refreshSessionProjections(sessionId)
         return sessionId
+    }
+
+    /**
+     * 从 `GET /v1/sessions` 把某个会话的投影补进本地列表。
+     *
+     * 新建会话时网关只回 `{sessionId}`，投影（含 `agentTeam`）要等下一帧
+     * `session.updated` 或下次列表刷新才有；这中间新对话打开时模型菜单里
+     * 没有「启用智能体团队协作」，看起来像功能丢了。只合并投影、不动其它字段：
+     * 列表刷新里后端可能还没把这条会话放进项目成员表，整行覆盖会把它从当前分组里弄丢。
+     */
+    private suspend fun refreshSessionProjections(sessionId: String) {
+        // 不带 workspaceId：网关按 workspace.sessionIds 过滤，刚建的会话还没进成员表，
+        // 带过滤会直接查不到它。
+        val remote = runCatching { transport.api.sessions(null) }
+            .getOrNull()
+            ?.firstOrNull { it.id == sessionId }
+            ?: return
+        _sessions.value = _sessions.value.map { session ->
+            if (session.id != sessionId) {
+                session
+            } else {
+                session.copy(
+                    projections = session.projections.mergeWith(remote.projections),
+                    running = remote.running,
+                    pendingInput = remote.pendingInput,
+                )
+            }
+        }
     }
 
     // ------------------------------------------------------------ 本机操作
@@ -1155,6 +1209,87 @@ class GatewayRepository(
             val action = if (attachments.isEmpty()) "发送" else "上传/发送"
             emitNotice(NoticeLevel.ERROR, "${action}失败：${error.toUserMessage()}")
             false
+        }
+    }
+
+    // ------------------------------------------------------------ 待发送消息
+
+    /**
+     * 把一条消息挂成「任务完成后发送」。
+     *
+     * 只在当前会话正在跑时使用（空闲会话直接走 [sendMessage]，不需要排队）。
+     * 返回 null 表示消息为空（无正文也无附件），调用方应忽略。
+     */
+    fun enqueuePendingMessage(
+        sessionId: String,
+        text: String,
+        attachments: List<OutgoingAttachment> = emptyList(),
+    ): PendingMessage? {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty() && attachments.isEmpty()) return null
+        val pending = PendingMessage(
+            id = "pending-${System.currentTimeMillis()}-${pendingMessageSeq++}",
+            sessionId = sessionId,
+            text = trimmed,
+            attachments = attachments,
+        )
+        _pendingMessages.value = _pendingMessages.value + (
+            sessionId to (_pendingMessages.value[sessionId].orEmpty() + pending)
+        )
+        return pending
+    }
+
+    /** 当前会话的待发送消息（按加入顺序）。 */
+    fun pendingMessagesFor(sessionId: String?): List<PendingMessage> =
+        _pendingMessages.value[sessionId].orEmpty()
+
+    /** 删除一条待发送消息（点卡片上的删除）。 */
+    fun discardPendingMessage(id: String) {
+        _pendingMessages.value = _pendingMessages.value.mapValues { (_, queue) ->
+            queue.filterNot { it.id == id }
+        }.filterValues { it.isNotEmpty() }
+    }
+
+    /**
+     * 立即发送一条待发送消息（点卡片上的「直接发送」，即 steer 模式）。
+     *
+     * 先把它从队列里摘掉，再真正发出去；发送失败不再恢复队列（用户可重新输入），
+     * 与聊天输入框普通发送失败的语义一致。
+     */
+    suspend fun sendPendingMessageNow(id: String): Boolean {
+        val pending = _pendingMessages.value.values.flatten().firstOrNull { it.id == id }
+            ?: return false
+        discardPendingMessage(id)
+        return sendMessage(
+            text = pending.text,
+            mode = SendMessageRequest.MODE_STEER,
+            sessionId = pending.sessionId,
+            attachments = pending.attachments,
+        )
+    }
+
+    /**
+     * 某一轮真正结束后，把该会话排队的待发送消息按加入顺序自动发出去。
+     *
+     * 逐条串行发（每条都可能上传附件）；某条失败只中断这一条，队列里剩余的消息
+     * 仍然保留，等下一轮结束再试（与桌面端队列「失败不吞、继续排队」的直觉一致）。
+     */
+    private suspend fun flushPendingMessages(sessionId: String) {
+        val queue = _pendingMessages.value[sessionId].orEmpty()
+        if (queue.isEmpty()) return
+        for (pending in queue) {
+            if (sendMessage(
+                    text = pending.text,
+                    mode = SendMessageRequest.MODE_QUEUE,
+                    sessionId = pending.sessionId,
+                    attachments = pending.attachments,
+                )
+            ) {
+                discardPendingMessage(pending.id)
+            } else {
+                // 这一条没发出去：保留它和它之后的，等下一轮结束再试。
+                break
+            }
         }
     }
 
@@ -1291,6 +1426,56 @@ class GatewayRepository(
             throw cancelled
         } catch (error: Throwable) {
             emitNotice(NoticeLevel.WARN, "切换智能体团队协作失败：${error.toUserMessage()}")
+            false
+        }
+    }
+
+    /**
+     * 编辑 / 暂停 / 恢复 / 删除当前会话的目标（DSH goal 系列方法，走 `POST /v1/sessions/{id}/goal`）。
+     *
+     * DSH 动作成功后会写 `goal/change` 事件 → 投影增量 → 卡片自动刷新；
+     * 这里用端点返回的 `goal` 做**即时本地更新**，避免等下一次 `session.updated`。
+     *
+     * @param objective 仅 [GoalAction.EDIT] 使用；会 trim，空白内容直接拒绝。
+     * @return 是否已提交给网关；未选中会话、目标内容为空、旧网关/接口失败都返回 false。
+     */
+    suspend fun updateGoal(action: GoalAction, objective: String? = null): Boolean {
+        val sessionId = _selectedSessionId.value
+        if (sessionId == null) {
+            emitNotice(NoticeLevel.WARN, "请先选择会话")
+            return false
+        }
+        val nextObjective = objective?.trim()
+        if (action == GoalAction.EDIT && nextObjective.isNullOrEmpty()) {
+            emitNotice(NoticeLevel.WARN, "目标内容不能为空")
+            return false
+        }
+        return try {
+            val response = transport.api.goalAction(
+                sessionId = sessionId,
+                action = action,
+                // 非 edit 动作网关忽略 objective，这里干脆不传。
+                objective = nextObjective.takeIf { action == GoalAction.EDIT },
+            )
+            _sessions.value = _sessions.value.map {
+                if (it.id == sessionId) it.withGoal(response.goal) else it
+            }
+            true
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            // 旧网关没有该路由：默认实现抛 unsupported，真实旧网关是 404 not_found。
+            // 两者都提示升级网关，而不是「资源不存在或已结束」。
+            val unsupported = error is GatewayException &&
+                (error.code == GatewayException.CODE_UNSUPPORTED || error.isNotFound)
+            if (unsupported) {
+                emitNotice(
+                    NoticeLevel.WARN,
+                    "更新目标失败：当前网关不支持目标操作，升级 dsh-gateway 后可用",
+                )
+            } else {
+                emitNotice(NoticeLevel.WARN, "更新目标失败：${error.toUserMessage()}")
+            }
             false
         }
     }

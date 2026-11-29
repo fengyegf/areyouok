@@ -344,6 +344,44 @@
     <string name="composer_send_after_desc">等这一轮跑完，再作为下一条消息发送</string>
     <string name="composer_sent_now">已发送，正在引导当前回答</string>
     <string name="composer_sent_after">已加入队列，本轮结束后发送</string>
+    <string name="composer_sent">已发送</string>
+    <!-- 待发送卡片：任务完成后发送的本地排队消息 -->
+    <string name="composer_pending_title">任务完成后发送</string>
+    <string name="composer_pending_attachments">等 %1$d 个附件</string>
+    <string name="composer_pending_send_now">直接发送</string>
+    <string name="composer_pending_edit">修改</string>
+    <string name="composer_pending_delete">删除</string>
+    <string name="composer_pending_enqueued">已加入待发送，本轮结束后自动发送</string>
+
+    <!-- 输入框托盘里的「进行中的目标」卡片（DSH goal 投影，见 docs/goal-card.md §4.2） -->
+    <string name="composer_goal_active">进行中的目标</string>
+    <string name="composer_goal_paused">已暂停的目标</string>
+    <string name="composer_goal_blocked">受阻的目标</string>
+    <string name="composer_goal_actions">目标操作</string>
+    <string name="composer_goal_edit">编辑目标</string>
+    <string name="composer_goal_pause">暂停目标</string>
+    <string name="composer_goal_resume">恢复目标</string>
+    <string name="composer_goal_clear">删除目标</string>
+    <string name="composer_goal_edit_hint">目标内容</string>
+    <string name="composer_goal_save">保存</string>
+    <string name="composer_goal_cancel">取消</string>
+    <string name="composer_goal_pause_confirm_title">暂停这个目标？</string>
+    <string name="composer_goal_pause_confirm_body">暂停后不再自动继续执行，随时可以恢复。</string>
+    <string name="composer_goal_pause_confirm_action">暂停目标</string>
+    <string name="composer_goal_clear_confirm_title">删除这个目标？</string>
+    <string name="composer_goal_clear_confirm_body">删除后当前目标会被清除，历史仍保留在会话日志中。</string>
+    <string name="composer_goal_clear_confirm_action">删除目标</string>
+
+    <!-- 输入框托盘：任务清单（DSH todos 投影） -->
+    <string name="composer_todo_title">任务</string>
+    <string name="composer_todo_done">%1$d 已完成</string>
+    <string name="composer_todo_active">%1$d 进行中</string>
+    <string name="composer_todo_pending">%1$d 待处理</string>
+    <string name="composer_todo_expand">展开任务清单</string>
+    <string name="composer_todo_collapse">收起任务清单</string>
+    <string name="composer_todo_status_completed">已完成</string>
+    <string name="composer_todo_status_in_progress">进行中</string>
+    <string name="composer_todo_status_pending">待处理</string>
     <string name="composer_attach_file">添加文件</string>
     <string name="composer_attachment_remove">移除附件</string>
     <string name="composer_attachment_read_failed">读取文件失败，或文件超过 32 MB</string>

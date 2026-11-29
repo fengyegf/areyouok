@@ -103,6 +103,7 @@ import com.catmoecircle.areyouok.gateway.discovery.DiscoveredGateway
 import com.catmoecircle.areyouok.gateway.pairing.PairInvite
 import com.catmoecircle.areyouok.gateway.pairing.PairInviteParser
 import com.catmoecircle.areyouok.gateway.protocol.Intervention
+import com.catmoecircle.areyouok.gateway.protocol.GoalAction
 import com.catmoecircle.areyouok.gateway.protocol.ModelCatalog
 import com.catmoecircle.areyouok.gateway.protocol.ModelSelection
 import com.catmoecircle.areyouok.gateway.protocol.OutgoingAttachment
@@ -111,19 +112,21 @@ import com.catmoecircle.areyouok.gateway.protocol.PermissionOption
 import com.catmoecircle.areyouok.gateway.protocol.QuestionAnswer
 import com.catmoecircle.areyouok.gateway.protocol.ReasoningEffort
 import com.catmoecircle.areyouok.gateway.protocol.SendMessageRequest
+import com.catmoecircle.areyouok.gateway.protocol.SessionGoal
+import com.catmoecircle.areyouok.gateway.protocol.SessionTodo
 import com.catmoecircle.areyouok.gateway.protocol.SessionSummary
 import com.catmoecircle.areyouok.gateway.protocol.ActivitySubagent
 import com.catmoecircle.areyouok.gateway.protocol.TeamActivity
 import com.catmoecircle.areyouok.gateway.protocol.effectivePermissionPreset
 import com.catmoecircle.areyouok.gateway.repository.ChatMessage
 import com.catmoecircle.areyouok.gateway.repository.ChatRole
+import com.catmoecircle.areyouok.gateway.repository.PendingMessage
 import com.catmoecircle.areyouok.gateway.repository.SessionProject
 import com.catmoecircle.areyouok.gateway.repository.SessionProjectGrouping
 import com.catmoecircle.areyouok.gateway.repository.SubagentPreview
 import com.catmoecircle.areyouok.gateway.repository.ConnectionState
 import com.catmoecircle.areyouok.gateway.repository.ConnectionPhase
 import com.catmoecircle.areyouok.gateway.repository.ThinkingTranslation
-import com.catmoecircle.areyouok.gateway.service.GatewayChannels
 import com.catmoecircle.areyouok.gateway.service.GatewayService
 import com.catmoecircle.areyouok.gateway.transport.GatewayEndpoint
 import com.catmoecircle.areyouok.gateway.transport.toUserMessage
@@ -179,6 +182,9 @@ private val ComposerTextStyle = TextStyle(
 
 /** 输入框底部浮层的形态：思考强度、模型列表、权限。 */
 private enum class ComposerMenu { NONE, MODEL, MODEL_PICKER, PERMISSION }
+
+/** 目标操作的确认框类型：暂停 / 删除（恢复不确认）。 */
+private enum class GoalConfirm { PAUSE, CLEAR }
 
 /**
  * 聊天页的数据快照，便于预览与测试时构造稳定状态。
@@ -241,6 +247,7 @@ fun ChatScreen(modifier: Modifier = Modifier) {
     val teamActivityUnsupported by repository.teamActivityUnsupported.collectAsState()
     val subagentPreview by repository.subagentPreview.collectAsState()
     val translations by repository.translations.collectAsState()
+    val pendingMessages by repository.pendingMessages.collectAsState()
     val selectedSession = remember(sessions, selectedSessionId) {
         sessions.firstOrNull { it.id == selectedSessionId }
     }
@@ -577,30 +584,50 @@ fun ChatScreen(modifier: Modifier = Modifier) {
             onRemoveAttachment = { id -> attachments = attachments.filterNot { it.id == id } },
             onSend = { text, mode ->
                 // 发送时快照一份附件：上传期间用户继续改动输入框也不影响这条消息。
-                val pending = attachments
-                scope.launch {
-                    if (repository.sendMessage(
-                            text = text,
-                            mode = mode,
-                            attachments = pending.map { attachment ->
-                                OutgoingAttachment(attachment.name, attachment.mimeType, attachment.bytes)
-                            },
-                        )
-                    ) {
-                        draft = ""
-                        attachments = emptyList()
-                        Toast.makeText(
-                            context,
-                            if (mode == SendMessageRequest.MODE_STEER) {
-                                R.string.composer_sent_now
-                            } else {
-                                R.string.composer_sent_after
-                            },
-                            Toast.LENGTH_SHORT,
-                        ).show()
+                val pending = attachments.map { attachment ->
+                    OutgoingAttachment(attachment.name, attachment.mimeType, attachment.bytes)
+                }
+                // 运行中选「回答完成后追加」：挂成待发送卡片，等本轮结束自动发出，不立刻发。
+                val sessionId = selectedSessionId
+                if (mode == SendMessageRequest.MODE_QUEUE && running && sessionId != null) {
+                    repository.enqueuePendingMessage(sessionId, text, pending)
+                    draft = ""
+                    attachments = emptyList()
+                    Toast.makeText(
+                        context,
+                        R.string.composer_pending_enqueued,
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                } else {
+                    scope.launch {
+                        if (repository.sendMessage(
+                                text = text,
+                                mode = mode,
+                                attachments = pending,
+                            )
+                        ) {
+                            draft = ""
+                            attachments = emptyList()
+                            Toast.makeText(
+                                context,
+                                if (mode == SendMessageRequest.MODE_STEER) {
+                                    R.string.composer_sent_now
+                                } else {
+                                    R.string.composer_sent
+                                },
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
                     }
                 }
             },
+            onSendPendingNow = { id -> scope.launch { repository.sendPendingMessageNow(id) } },
+            onEditPending = { id, text ->
+                // 修改：把正文搬回输入框，并移除这条待发送卡片，让用户改完重新发送/排队。
+                draft = text
+                repository.discardPendingMessage(id)
+            },
+            onDiscardPending = { id -> repository.discardPendingMessage(id) },
             onStop = { scope.launch { repository.interrupt() } },
             onLoadOlder = { repository.loadOlderMessages() },
             // 左上菜单按钮仍然打开左侧边栏；右上胶囊改开团队面板，两者互斥。
@@ -669,6 +696,9 @@ fun ChatScreen(modifier: Modifier = Modifier) {
                 scope.launch { repository.selectPermission(preset) }
             },
             onSetTeamEnabled = { enabled -> repository.setTeamEnabled(enabled) },
+            onGoalAction = { action, objective ->
+                repository.updateGoal(action, objective)
+            },
             bubbleEnabled = bubbleEnabled,
             onBubbleChange = { enabled ->
                 if (enabled) {
@@ -689,6 +719,7 @@ fun ChatScreen(modifier: Modifier = Modifier) {
             workStepFoldedReplies = workStepFoldedReplies,
             translationEnabled = translationEnabled,
             translations = translations,
+            pendingMessages = pendingMessages,
             onTranslate = { message ->
                 // 流式中也翻：repository 按段落去重，已写完的段落先翻，边思考边出译文。
                 if (message.role == ChatRole.THINKING && message.text.isNotBlank()) {
@@ -919,6 +950,14 @@ fun ChatScreenContent(
     onRemoveAttachment: (String) -> Unit = {},
     /** 发送一条消息；第二个参数是发送模式：`queue`（本轮结束后追加）或 `steer`（立即引导）。 */
     onSend: (text: String, mode: String) -> Unit,
+    /** 各会话的待发送消息（「任务完成后发送」）；当前会话的卡片据此渲染。 */
+    pendingMessages: Map<String, List<PendingMessage>> = emptyMap(),
+    /** 立即发送一条待发送消息（steer 模式）。 */
+    onSendPendingNow: (id: String) -> Unit = {},
+    /** 修改一条待发送消息的正文。 */
+    onEditPending: (id: String, text: String) -> Unit = { _, _ -> },
+    /** 删除一条待发送消息。 */
+    onDiscardPending: (id: String) -> Unit = {},
     onStop: () -> Unit,
     onLoadOlder: () -> Unit = {},
     onOpenSidebar: () -> Unit,
@@ -951,6 +990,8 @@ fun ChatScreenContent(
     onSelectPermission: (preset: String) -> Unit = {},
     /** 开关「智能体团队协作」；返回是否已提交给网关（HTTP 成功后才更新本地投影）。 */
     onSetTeamEnabled: suspend (enabled: Boolean) -> Boolean = { false },
+    /** 目标操作（编辑 / 暂停 / 恢复 / 删除）；返回是否已提交给网关。 */
+    onGoalAction: suspend (action: GoalAction, objective: String?) -> Boolean = { _, _ -> false },
     discoveredGateways: List<DiscoveredGateway> = emptyList(),
     onSelectGateway: (DiscoveredGateway) -> Unit = {},
     onNewSessionInProject: (workspaceId: String?) -> Unit = {},
@@ -1048,6 +1089,29 @@ fun ChatScreenContent(
     var pendingTeamDisable by remember { mutableStateOf(false) }
     var teamInfoOpen by remember { mutableStateOf(false) }
 
+    // ---- 进行中的目标（DSH `goal` 投影；只读展示 + 写操作走 repository） ----------
+    // 子代理会话不展示（桌面端同样只在主会话里显示）；complete 的目标整条消失。
+    val currentGoal: SessionGoal? = state.selectedSession
+        ?.takeIf { !it.isSubagent }
+        ?.goal
+        ?.takeIf { !it.isComplete }
+    // 点卡片向上弹出的操作菜单；编辑目标在托盘里原地变输入框；暂停/删除先弹确认框。
+    var goalMenuOpen by rememberSaveable { mutableStateOf(false) }
+    var goalEditing by rememberSaveable { mutableStateOf(false) }
+    var goalDraft by rememberSaveable { mutableStateOf("") }
+    var goalConfirm by remember { mutableStateOf<GoalConfirm?>(null) }
+    val goalScope = rememberCoroutineScope()
+
+    // ---- 任务清单（DSH `todos` 投影；summary:false，跟随会话时由网关补快照） ------
+    val todos = state.selectedSession
+        ?.takeIf { !it.isSubagent }
+        ?.todos
+        .orEmpty()
+    // 默认收起成一排；切换会话后回到收起态。
+    var todoExpanded by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(state.selectedSessionId) { todoExpanded = false }
+    LaunchedEffect(todos.isEmpty()) { if (todos.isEmpty()) todoExpanded = false }
+
     var composerMenu by remember { mutableStateOf(ComposerMenu.NONE) }
     // 运行中发第二条消息时的「立即发送 / 回答完成后追加」菜单；点空白处收起。
     var sendMenuOpen by remember { mutableStateOf(false) }
@@ -1100,11 +1164,26 @@ fun ChatScreenContent(
         // 团队相关的浮层也属于「当前会话」，切会话时一并收起，避免把 A 的确认发到 B。
         pendingTeamDisable = false
         teamInfoOpen = false
+        // 目标菜单/编辑弹窗同理：切会话后操作的对象已经变了。
+        goalMenuOpen = false
+        goalEditing = false
+        goalDraft = ""
+        goalConfirm = null
     }
 
     // 草稿发出去（或清空）后菜单没有意义了，自动收起。
     LaunchedEffect(draft) {
         if (draft.isBlank()) sendMenuOpen = false
+    }
+
+    // 目标被清除 / 切到没有目标的会话：菜单与编辑弹窗立即收起，不停在空壳上。
+    LaunchedEffect(currentGoal?.id) {
+        if (currentGoal == null) {
+            goalMenuOpen = false
+            goalEditing = false
+            goalDraft = ""
+            goalConfirm = null
+        }
     }
 
     Box(
@@ -1182,6 +1261,21 @@ fun ChatScreenContent(
                     .fillMaxSize()
                     .clickable(interactionSource = null, indication = null) {
                         sendMenuOpen = false
+                },
+            )
+        }
+
+        // 目标操作菜单的点击外部收起层：与发送时机菜单同层，菜单/输入框都在它上层。
+        AnimatedVisibility(
+            visible = goalMenuOpen && currentGoal != null,
+            enter = fadeIn(tween(100)),
+            exit = fadeOut(tween(100)),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clickable(interactionSource = null, indication = null) {
+                        goalMenuOpen = false
                     },
             )
         }
@@ -1198,20 +1292,81 @@ fun ChatScreenContent(
                 onSend = { onSend(draft, SendMessageRequest.MODE_QUEUE) },
                 onSendMode = { mode -> onSend(draft, mode) },
                 sendMenuOpen = sendMenuOpen,
-                onOpenSendMenu = { sendMenuOpen = !sendMenuOpen },
+                onOpenSendMenu = {
+                    goalMenuOpen = false
+                    sendMenuOpen = !sendMenuOpen
+                },
                 onDismissSendMenu = { sendMenuOpen = false },
+                todos = todos,
+                todoExpanded = todoExpanded,
+                onToggleTodo = { todoExpanded = !todoExpanded },
+                goal = currentGoal,
+                onGoalClick = {
+                    // 三个浮层互斥：打开目标菜单前先收起其它菜单。
+                    sendMenuOpen = false
+                    composerMenu = ComposerMenu.NONE
+                    goalMenuOpen = true
+                },
+                goalMenuOpen = goalMenuOpen && currentGoal != null,
+                onDismissGoalMenu = { goalMenuOpen = false },
+                goalEditing = goalEditing,
+                goalDraft = goalDraft,
+                onGoalDraftChange = { goalDraft = it },
+                onGoalEdit = {
+                    goalMenuOpen = false
+                    goalDraft = currentGoal?.objective.orEmpty()
+                    goalEditing = true
+                },
+                onGoalTogglePause = {
+                    goalMenuOpen = false
+                    if (currentGoal?.isResumable == true) {
+                        // 已暂停 / 受阻：直接恢复（可逆，不需要确认）。
+                        goalScope.launch { onGoalAction(GoalAction.RESUME, null) }
+                    } else {
+                        // 进行中：先确认，再停止自动续行。
+                        goalConfirm = GoalConfirm.PAUSE
+                    }
+                },
+                onGoalClear = {
+                    goalMenuOpen = false
+                    goalConfirm = GoalConfirm.CLEAR
+                },
+                onGoalSave = {
+                    val objective = goalDraft.trim()
+                    if (objective.isNotEmpty()) {
+                        focusManager.clearFocus()
+                        goalEditing = false
+                        goalDraft = ""
+                        goalScope.launch { onGoalAction(GoalAction.EDIT, objective) }
+                    }
+                },
+                onGoalCancel = {
+                    focusManager.clearFocus()
+                    goalEditing = false
+                    goalDraft = ""
+                },
+                pendingMessages = pendingMessages[state.selectedSessionId].orEmpty(),
+                onSendPendingNow = onSendPendingNow,
+                onEditPending = onEditPending,
+                onDiscardPending = onDiscardPending,
                 running = state.running,
                 onStop = onStop,
                 modelLabel = currentModelLabel,
                 effortLabel = currentEffortLabel,
                 onModelClick = if (composerToolsReady && modelOptions.isNotEmpty()) {
-                    ({ composerMenu = ComposerMenu.MODEL })
+                    ({
+                        goalMenuOpen = false
+                        composerMenu = ComposerMenu.MODEL
+                    })
                 } else {
                     null
                 },
                 permissionValue = currentPermission,
                 onPermissionClick = if (composerToolsReady && permissionOptions.isNotEmpty()) {
-                    ({ composerMenu = ComposerMenu.PERMISSION })
+                    ({
+                        goalMenuOpen = false
+                        composerMenu = ComposerMenu.PERMISSION
+                    })
                 } else {
                     null
                 },
@@ -1352,6 +1507,34 @@ fun ChatScreenContent(
             )
         }
 
+        // 暂停 / 删除目标前的确认框（恢复可逆，不确认直接下发）。
+        when (goalConfirm) {
+            GoalConfirm.PAUSE -> GoalConfirmDialog(
+                title = stringResource(R.string.composer_goal_pause_confirm_title),
+                body = stringResource(R.string.composer_goal_pause_confirm_body),
+                confirmLabel = stringResource(R.string.composer_goal_pause_confirm_action),
+                onDismiss = { goalConfirm = null },
+                onConfirm = {
+                    goalConfirm = null
+                    goalScope.launch { onGoalAction(GoalAction.PAUSE, null) }
+                },
+            )
+
+            GoalConfirm.CLEAR -> GoalConfirmDialog(
+                title = stringResource(R.string.composer_goal_clear_confirm_title),
+                body = stringResource(R.string.composer_goal_clear_confirm_body),
+                confirmLabel = stringResource(R.string.composer_goal_clear_confirm_action),
+                destructive = true,
+                onDismiss = { goalConfirm = null },
+                onConfirm = {
+                    goalConfirm = null
+                    goalScope.launch { onGoalAction(GoalAction.CLEAR, null) }
+                },
+            )
+
+            null -> Unit
+        }
+
         ModalSidebar(
             open = sidebarOpen,
             onDismiss = onDismissSidebar,
@@ -1463,6 +1646,31 @@ private fun ChatComposerDock(
     sendMenuOpen: Boolean = false,
     onOpenSendMenu: () -> Unit = {},
     onDismissSendMenu: () -> Unit = {},
+    /** 当前会话的任务清单（DSH `todos` 投影）；空列表时托盘里没有任务卡片。 */
+    todos: List<SessionTodo> = emptyList(),
+    /** 任务清单是否展开（默认收起成一排，点行切换）。 */
+    todoExpanded: Boolean = false,
+    onToggleTodo: () -> Unit = {},
+    /** 当前会话的进行中目标（complete/子会话已由调用方过滤）；null 时托盘里没有目标卡片。 */
+    goal: SessionGoal? = null,
+    onGoalClick: () -> Unit = {},
+    /** 目标操作菜单是否展开（点托盘卡片打开，点空白/操作后收起）。 */
+    goalMenuOpen: Boolean = false,
+    onDismissGoalMenu: () -> Unit = {},
+    onGoalEdit: () -> Unit = {},
+    onGoalTogglePause: () -> Unit = {},
+    onGoalClear: () -> Unit = {},
+    /** 目标内联编辑态：卡片原地变成输入框（预填当前 objective）。 */
+    goalEditing: Boolean = false,
+    goalDraft: String = "",
+    onGoalDraftChange: (String) -> Unit = {},
+    onGoalSave: () -> Unit = {},
+    onGoalCancel: () -> Unit = {},
+    /** 当前会话的待发送消息（任务完成后发送）；位于输入框下层。 */
+    pendingMessages: List<PendingMessage> = emptyList(),
+    onSendPendingNow: (String) -> Unit = {},
+    onEditPending: (String, String) -> Unit = { _, _ -> },
+    onDiscardPending: (String) -> Unit = {},
     running: Boolean,
     onStop: () -> Unit,
     modifier: Modifier = Modifier,
@@ -1503,6 +1711,28 @@ private fun ChatComposerDock(
                 )
                 .padding(top = 28.dp, bottom = 14.dp)
         ) {
+            // 目标操作菜单（点托盘里的卡片弹出）：与发送时机菜单同一层、都在输入框上方。
+            AnimatedVisibility(
+                visible = goalMenuOpen && goal != null,
+                enter = fadeIn(tween(120)) + slideInVertically(tween(160)) { it / 6 },
+                exit = fadeOut(tween(90)) + slideOutVertically(tween(120)) { it / 6 },
+            ) {
+                if (goal != null) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 18.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        GoalActionMenu(
+                            goal = goal,
+                            onEdit = onGoalEdit,
+                            onTogglePause = onGoalTogglePause,
+                            onClear = onGoalClear,
+                        )
+                    }
+                }
+            }
             // 运行中发第二条消息前先选「立即发送 / 回答完成后追加」——两条都会被 AI 看到，
             // 区别只在时机：steer 立刻插进当前回答，queue 等这一轮跑完再发。
             AnimatedVisibility(
@@ -1528,9 +1758,46 @@ private fun ChatComposerDock(
                     )
                 }
             }
+            // 输入框背后的通用托盘：任务清单 → 目标卡片 → 待发送消息，三者可以同时存在。
+            val tray: ComposerTrayContent? = if (
+                todos.isNotEmpty() || goal != null || pendingMessages.isNotEmpty()
+            ) {
+                {
+                    if (todos.isNotEmpty()) {
+                        TodoCard(
+                            todos = todos,
+                            expanded = todoExpanded,
+                            onToggle = onToggleTodo,
+                        )
+                    }
+                    if (goal != null) {
+                        if (goalEditing) {
+                            GoalEditCard(
+                                objective = goalDraft,
+                                onObjectiveChange = onGoalDraftChange,
+                                onSave = onGoalSave,
+                                onCancel = onGoalCancel,
+                            )
+                        } else {
+                            GoalCard(goal = goal, onClick = onGoalClick)
+                        }
+                    }
+                    pendingMessages.forEach { pending ->
+                        PendingMessageCard(
+                            pending = pending,
+                            onSendNow = { onSendPendingNow(pending.id) },
+                            onEdit = { onEditPending(pending.id, pending.text) },
+                            onDelete = { onDiscardPending(pending.id) },
+                        )
+                    }
+                }
+            } else {
+                null
+            }
             ChatComposer(
                 value = value,
                 onValueChange = onValueChange,
+                tray = tray,
                 attachments = attachments,
                 onPickAttachments = onPickAttachments,
                 onRemoveAttachment = onRemoveAttachment,
@@ -1551,10 +1818,12 @@ private fun ChatComposerDock(
 /**
  * 底部输入框胶囊。
  *
- * 宽度由 IME 动画进度驱动：键盘上升时胶囊同步向两侧撑开，键盘下降时同步收窄，
- * 与系统键盘动画逐帧对齐，而不是等升降结束再跳变。高度随多行输入自然增长。
+ * 空草稿时宽度由 IME 动画进度驱动：键盘上升时胶囊同步向两侧撑开，键盘下降时同步收窄，
+ * 与系统键盘动画逐帧对齐，而不是等升降结束再跳变；有草稿时宽度直接切到对应端点，
+ * 不逐帧重排文字（否则多行草稿会像打字机一样一个字一个字跳）。高度随多行输入自然增长。
  *
  * 右侧是发送/停止按钮：running 时显示停止（打断当前 turn），否则显示发送。
+ * 有草稿时发送键独占底部一排，文字全部留在它上方，点选文字不会误触发送。
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -1563,6 +1832,8 @@ fun ChatComposer(
     onValueChange: (String) -> Unit,
     modifier: Modifier = Modifier,
     expandedOverride: Boolean? = null,
+    /** 输入框背后托盘里的内容；null 时托盘收回输入框背后。 */
+    tray: ComposerTrayContent? = null,
     /** 已选好、等待随下一条消息发送的附件。 */
     attachments: List<ComposerAttachment> = emptyList(),
     /** 操作行左侧「+」：打开系统文件选择器。 */
@@ -1661,6 +1932,7 @@ fun ChatComposer(
     }
     // 上一帧的进度：只用于判断「键盘正在回升时进度是否在倒退」，是普通字段，不参与重组。
     val lastMorph = remember { floatArrayOf(0f) }
+    val previousMorph = lastMorph[0]
     val rawMorph = when {
         imeFraction > 0f -> imeFraction
         fallbackActive -> fallbackFraction
@@ -1669,25 +1941,41 @@ fun ChatComposer(
     val morph = expandedOverride?.let { if (it) 1f else 0f }
         ?: composerMorphOnReversal(
             raw = rawMorph,
-            previous = lastMorph[0],
+            previous = previousMorph,
             imeBottom = imeInsets.getBottom(density),
             imeTargetBottom = imeAnimationTarget.getBottom(density),
         )
     lastMorph[0] = morph
 
-    // 宽度、左右留白、底行高度、文字可用宽度全部由同一个进度插值。
+    val hasDraft = value.isNotEmpty()
+    // 宽度始终跟 morph 逐帧同步：有无草稿都是「胶囊 → 卡片」同一条连续曲线一起变化，
+    // 不再对有草稿的情况做「方向确认后直接跳到终点」的特殊处理。
+    val widthMorph = morph
+
+    // 发送键独占底部一排：有草稿时这一行常驻，文字全部留在它上方，点选文字时不会误触发送；
+    // 草稿清空后行高补间回落到 0，发送键滑回空胶囊正中。
+    val draftRowFraction by animateFloatAsState(
+        targetValue = if (hasDraft) 1f else 0f,
+        animationSpec = tween(durationMillis = 160),
+        label = "composerDraftRow",
+    )
+    val rowProgress = maxOf(morph, draftRowFraction)
+
+    // 宽度、左右留白、底行高度、文字可用宽度全部由同一组成长进度驱动。
     val sideInset = ComposerSideInsetCollapsed +
-        (ComposerSideInsetExpanded - ComposerSideInsetCollapsed) * morph
-    val horizontalStart = 20.dp + (14.dp - 20.dp) * morph
-    val textEndInset = 44.dp + (8.dp - 44.dp) * morph
+        (ComposerSideInsetExpanded - ComposerSideInsetCollapsed) * widthMorph
+    val horizontalStart = 20.dp + (14.dp - 20.dp) * widthMorph
+    // 发送键独占一排时不再挤占文字宽度；空草稿时按钮与文字同一排，右侧要给按钮留位置。
+    val textEndInset = if (hasDraft) 8.dp else 44.dp + (8.dp - 44.dp) * widthMorph
     val bottomInset = 4.dp + 2.dp * morph
-    val controlsHeight = 36.dp * morph
+    val controlsHeight = 36.dp * rowProgress
 
     Box(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = sideInset)
     ) {
+      ComposerTrayHost(tray = tray, modifier = Modifier.fillMaxWidth()) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1729,15 +2017,17 @@ fun ChatComposer(
                     )
                 }
 
-                // 操作行高度随同一进度从 0 长到 36dp，内容同步淡入；
-                // 不是「先到位再补动画」，而是和键盘同一条时间线。
+                // 底部操作行：有草稿时这一排在收起态也保留，作为发送键独占的一排；
+                // 展开时高度随进度长到 36dp，左侧操作（附件/权限/模型）同步淡入。
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(controlsHeight)
                         .clipToBounds(),
                 ) {
-                    if (controlsHeight > 0.dp) {
+                    // alpha = 0 的组件仍然能被点到：展开进度归零后直接不组合左侧操作，
+                    // 否则收起态看不见的按钮会吃掉点击（也会留在无障碍树里）。
+                    if (morph > 0f) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1768,9 +2058,10 @@ fun ChatComposer(
                 }
             }
 
-            // 发送/停止按钮的纵向落点随 morph 连续插值：
-            // 收起时在胶囊内上下居中，展开时落到底部操作行（与下方内容同一条中线）。
-            // 用自定义 Alignment 而不是 BottomEnd，避免两个状态之间跳变。
+            // 发送键落在底部操作行里（见 [composerActionVerticalFraction]）：
+            // 有草稿时这一行常驻，发送键独站一排、文字全在它上方，点选文字不会误触发送；
+            // 空草稿时随展开进度从胶囊正中滑到底部操作行。
+            // 用自定义 Alignment 而不是 BottomEnd，两个状态之间连续插值不跳变。
             ComposerActionButton(
                 running = running,
                 // 只有附件没有文字也能发：文件本身就是这条消息的内容。
@@ -1779,10 +2070,13 @@ fun ChatComposer(
                 onStop = onStop,
                 onOpenSendMenu = onOpenSendMenu,
                 modifier = Modifier.align(
-                    ComposerActionAlignment(verticalFraction = 0.5f + 0.5f * morph)
+                    ComposerActionAlignment(
+                        verticalFraction = composerActionVerticalFraction(rowProgress),
+                    )
                 ),
             )
         }
+      }
     }
 }
 
@@ -1824,8 +2118,9 @@ private fun ComposerTextField(
  *
  * Box 传给 [Alignment.align] 的 `space` 是内容区可用尺寸，`size` 是按钮自身尺寸，
  * 所以 (space.height - size.height) * fraction 就是按钮上沿的偏移。
- * 收起态内容区上下留白对称（各 4dp），0.5f 正好等于胶囊正中；
- * 展开态内容区下方多出一条操作行，1f 让它和操作行同中线。
+ * 空草稿收起时内容区上下留白对称（各 4dp），0.5f 正好等于胶囊正中；
+ * 展开态内容区下方多出一条操作行，1f 让它和操作行同中线；有草稿时收起也保留这条行，
+ * 1f 让发送键正好落在这排里，不再和上方文字挤在同一横排。
  */
 private class ComposerActionAlignment(
     private val verticalFraction: Float,

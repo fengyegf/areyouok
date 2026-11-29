@@ -20,6 +20,44 @@ internal fun composerMorphOnReversal(
     imeTargetBottom: Int,
 ): Float = if (imeTargetBottom > imeBottom && raw < previous) previous else raw
 
+/** 判断进度是否真的在动：小于这个浮点容差的变化视为同一帧，避免动画抖帧时来回切换。 */
+internal const val ComposerMorphEpsilon = 0.0005f
+
+/**
+ * 有草稿时输入框宽度应该停在收起还是展开的尺寸。
+ *
+ * 宽度逐帧插值时，文字可用宽度每帧都跟着变，多行草稿会逐帧重新折行，
+ * 看起来就像有一个字一个字打出来的打字机效果。所以有草稿时方向一确认就把宽度切到终点：
+ * 收起瞬间收窄、展开瞬间撑满；高度仍然跟随键盘，不会和键盘动画脱节。
+ *
+ * 返回 `null` 表示跟随逐帧插值（空草稿保留原来的平滑形变）；
+ * 返回 0f / 1f 表示直接用收起 / 展开尺寸。
+ *
+ * 结果锁存到下一次方向反转：键盘动画掉帧、某帧进度没变时宽度不会来回跳。
+ */
+internal fun composerWidthTargetNext(
+    hasContent: Boolean,
+    morph: Float,
+    previous: Float,
+    current: Float?,
+): Float? = when {
+    !hasContent -> null
+    morph > previous + ComposerMorphEpsilon -> 1f
+    morph < previous - ComposerMorphEpsilon -> 0f
+    morph <= 0f -> 0f
+    morph >= 1f -> 1f
+    else -> current
+}
+
+/**
+ * 发送键的纵向落点：0f = 顶、0.5f = 内容区正中、1f = 底（底部操作行）。
+ *
+ * 有草稿时底部操作行常驻，rowProgress = 1 让发送键单独站在一排、文字全在它上方，
+ * 点选文字时不会误触；空草稿时 rowProgress 随「胶囊 → 卡片」进度从 0 到 1，
+ * 发送键就从胶囊正中滑到底部操作行。
+ */
+internal fun composerActionVerticalFraction(rowProgress: Float): Float = 0.5f + 0.5f * rowProgress
+
 /**
  * 键盘收起完成后，至少等这么久再决定是否清焦点。
  *

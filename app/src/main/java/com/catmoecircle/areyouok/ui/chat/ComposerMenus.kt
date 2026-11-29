@@ -44,6 +44,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -59,7 +60,6 @@ import androidx.compose.ui.window.Dialog
 import com.catmoecircle.areyouok.R
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.ChevronForward
-import top.yukonga.miuix.kmp.icon.extended.ExpandLess
 import top.yukonga.miuix.kmp.icon.extended.Info
 import top.yukonga.miuix.kmp.icon.extended.Lock
 import top.yukonga.miuix.kmp.icon.extended.Ok
@@ -206,13 +206,6 @@ fun ComposerModelChip(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-        Spacer(Modifier.width(2.dp))
-        Icon(
-            imageVector = MiuixIcons.Regular.ExpandLess,
-            contentDescription = null,
-            tint = colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-            modifier = Modifier.size(14.dp),
-        )
     }
 }
 
@@ -255,12 +248,14 @@ fun ComposerMenuCard(
 
 /** 菜单里的一行：可选图标 + 标题/说明 + 当前项勾选。 */
 @Composable
-private fun ComposerMenuRow(
+internal fun ComposerMenuRow(
     label: String,
     description: String?,
     selected: Boolean,
     onClick: () -> Unit,
     leadingIcon: ImageVector? = null,
+    /** 覆盖标题颜色（如「删除目标」用 error 色）；null 时按选中态取主题色。 */
+    labelColorOverride: Color? = null,
 ) {
     val colorScheme = MaterialTheme.colorScheme
     // 选中态用渐变过渡：切换权限/强度时勾是「滑过去」的，不是瞬移。
@@ -269,11 +264,12 @@ private fun ComposerMenuRow(
         animationSpec = tween(durationMillis = 180),
         label = "menuRowSelected",
     )
-    val labelColor by animateColorAsState(
+    val defaultLabelColor by animateColorAsState(
         targetValue = if (selected) colorScheme.primary else colorScheme.onSurface,
         animationSpec = tween(durationMillis = 180),
         label = "menuRowLabel",
     )
+    val labelColor = labelColorOverride ?: defaultLabelColor
     val leadingColor by animateColorAsState(
         targetValue = if (selected) colorScheme.primary else colorScheme.onSurfaceVariant,
         animationSpec = tween(durationMillis = 180),

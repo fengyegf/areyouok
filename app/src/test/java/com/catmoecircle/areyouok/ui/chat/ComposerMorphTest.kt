@@ -2,6 +2,8 @@ package com.catmoecircle.areyouok.ui.chat
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -66,5 +68,76 @@ class ComposerMorphTest {
         assertFalse(shouldReleaseComposerFocus(focused = true, imeVisible = false, imeTargetBottom = 900))
         assertFalse(shouldReleaseComposerFocus(focused = true, imeVisible = true, imeTargetBottom = 0))
         assertFalse(shouldReleaseComposerFocus(focused = false, imeVisible = false, imeTargetBottom = 0))
+    }
+
+    @Test
+    fun `draft makes the collapse width jump to the collapsed size`() {
+        // 收起第一帧：有草稿，直接切到收起尺寸，文字只重排一次。
+        val target = composerWidthTargetNext(
+            hasContent = true,
+            morph = 0.74f,
+            previous = 1f,
+            current = null,
+        )
+        assertNotNull(target)
+        assertEquals(0f, target!!, tolerance)
+        // 动画掉帧、进度暂时没变时保持锁存，宽度不会跳回去再跳回来。
+        val stalled = composerWidthTargetNext(
+            hasContent = true,
+            morph = 0.74f,
+            previous = 0.74f,
+            current = 0f,
+        )
+        assertNotNull(stalled)
+        assertEquals(0f, stalled!!, tolerance)
+    }
+
+    @Test
+    fun `draft also makes the expansion width jump to the expanded size`() {
+        val target = composerWidthTargetNext(
+            hasContent = true,
+            morph = 0.10f,
+            previous = 0f,
+            current = 0f,
+        )
+        assertNotNull(target)
+        assertEquals(1f, target!!, tolerance)
+    }
+
+    @Test
+    fun `empty draft still animates the width with the keyboard`() {
+        assertNull(
+            composerWidthTargetNext(hasContent = false, morph = 0.74f, previous = 1f, current = 0f),
+        )
+    }
+
+    @Test
+    fun `settled composer keeps its own end width`() {
+        val collapsed = composerWidthTargetNext(
+            hasContent = true,
+            morph = 0f,
+            previous = 0f,
+            current = null,
+        )
+        assertNotNull(collapsed)
+        assertEquals(0f, collapsed!!, tolerance)
+
+        val expanded = composerWidthTargetNext(
+            hasContent = true,
+            morph = 1f,
+            previous = 1f,
+            current = null,
+        )
+        assertNotNull(expanded)
+        assertEquals(1f, expanded!!, tolerance)
+    }
+
+    @Test
+    fun `send button gets its own bottom row while there is a draft`() {
+        // rowProgress = 1：发送键落在底部操作行，文字全在它上方。
+        assertEquals(1f, composerActionVerticalFraction(rowProgress = 1f), tolerance)
+        // 空草稿收起：胶囊正中；展开后滑到底部操作行。
+        assertEquals(0.5f, composerActionVerticalFraction(rowProgress = 0f), tolerance)
+        assertEquals(0.75f, composerActionVerticalFraction(rowProgress = 0.5f), tolerance)
     }
 }
