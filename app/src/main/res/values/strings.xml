@@ -7,6 +7,11 @@
     <string name="new_chat">新对话</string>
     <string name="settings">设置</string>
 
+    <!-- 顶部三段式导航：左侧边栏 / 中间会话信息 / 右侧新建对话与更多 -->
+    <string name="header_new_chat">新建对话</string>
+    <string name="header_more">更多</string>
+    <string name="header_more_team">团队协作</string>
+
     <!-- 右侧团队协作面板（子智能体 + 后台任务，见 docs/team-activity-panel.md） -->
     <string name="team_panel_open">打开团队协作面板</string>
     <string name="team_panel_close">关闭团队协作面板</string>

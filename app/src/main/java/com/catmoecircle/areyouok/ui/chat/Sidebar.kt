@@ -50,6 +50,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -90,6 +91,8 @@ private const val SidebarPanelStateKey = "sidebar-panel"
 fun SidebarMenuButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    /** 按钮直径：与顶部导航条同高（默认 44dp，聊天页用 48dp 对齐信息卡）。 */
+    diameter: Dp = 44.dp,
 ) {
     val colorScheme = MaterialTheme.colorScheme
     val darkSurface = colorScheme.surface.luminance() < 0.35f
@@ -97,7 +100,7 @@ fun SidebarMenuButton(
 
     Box(
         modifier = modifier
-            .size(44.dp)
+            .size(diameter)
             .shadow(
                 elevation = 8.dp,
                 shape = CircleShape,

@@ -9,14 +9,19 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -38,6 +43,7 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -49,6 +55,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -67,12 +74,19 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -161,6 +175,10 @@ import top.yukonga.miuix.kmp.blur.progressiveTextureBlur
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.Back
+import top.yukonga.miuix.kmp.icon.extended.Community
+import top.yukonga.miuix.kmp.icon.extended.Edit
+import top.yukonga.miuix.kmp.icon.extended.Folder
+import top.yukonga.miuix.kmp.icon.extended.More
 
 /** 输入框胶囊高度，聚焦前后保持一致。 */
 private val ComposerHeight = 50.dp
@@ -261,7 +279,7 @@ fun ChatScreen(modifier: Modifier = Modifier) {
     // 输入框里待发送的附件：选文件时读进内存，发送成功后清空（切会话也清空）。
     var attachments by remember { mutableStateOf<List<ComposerAttachment>>(emptyList()) }
     var sidebarOpen by rememberSaveable { mutableStateOf(false) }
-    // 右侧「团队协作」面板（右上连接胶囊的入口）：与左侧边栏互斥。
+    // 右侧「团队协作」面板（顶部「更多」菜单里的入口）：与左侧边栏互斥。
     var teamPanelOpen by rememberSaveable { mutableStateOf(false) }
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
     var pairing by remember { mutableStateOf(false) }
@@ -632,7 +650,7 @@ fun ChatScreen(modifier: Modifier = Modifier) {
             onDiscardPending = { id -> repository.discardPendingMessage(id) },
             onStop = { scope.launch { repository.interrupt() } },
             onLoadOlder = { repository.loadOlderMessages() },
-            // 左上菜单按钮仍然打开左侧边栏；右上胶囊改开团队面板，两者互斥。
+            // 左上菜单按钮仍然打开左侧边栏；右侧「更多」菜单里的团队协作打开右侧面板。
             onOpenSidebar = {
                 teamPanelOpen = false
                 sidebarOpen = true
@@ -965,7 +983,7 @@ fun ChatScreenContent(
     onOpenSidebar: () -> Unit,
     sidebarOpen: Boolean,
     onDismissSidebar: () -> Unit,
-    /** 右侧「团队协作」面板（右上连接胶囊打开；左上菜单按钮仍开左侧边栏）。 */
+    /** 右侧「团队协作」面板（顶部「更多」菜单打开；左上菜单按钮仍开左侧边栏）。 */
     teamPanelOpen: Boolean = false,
     onOpenTeamPanel: () -> Unit = {},
     onDismissTeamPanel: () -> Unit = {},
@@ -1115,6 +1133,8 @@ fun ChatScreenContent(
     LaunchedEffect(todos.isEmpty()) { if (todos.isEmpty()) todoExpanded = false }
 
     var composerMenu by remember { mutableStateOf(ComposerMenu.NONE) }
+    // 顶部「更多」菜单：与输入框菜单、发送时机菜单互斥，点外部收起。
+    var headerMoreOpen by rememberSaveable { mutableStateOf(false) }
     // 运行中发第二条消息时的「立即发送 / 回答完成后追加」菜单；点空白处收起。
     var sendMenuOpen by remember { mutableStateOf(false) }
     var lastComposerMenu by remember { mutableStateOf(ComposerMenu.MODEL) }
@@ -1225,30 +1245,31 @@ fun ChatScreenContent(
                 modifier = Modifier
                     .fillMaxSize()
                     .windowInsetsPadding(WindowInsets.statusBars)
-                    .padding(top = 56.dp),
+                    .padding(top = HeaderBarHeight + 12.dp),
             )
 
-            SidebarMenuButton(
-                onClick = {
+            ChatTopBar(
+                state = state,
+                onOpenSidebar = {
                     focusManager.clearFocus()
                     onOpenSidebar()
+                },
+                onNewChat = { workspaceId ->
+                    focusManager.clearFocus()
+                    onNewSessionInProject(workspaceId)
+                },
+                onOpenMore = {
+                    focusManager.clearFocus()
+                    // 顶部菜单和底部三块浮层互斥，避免两个卡片叠在一起。
+                    sendMenuOpen = false
+                    goalMenuOpen = false
+                    composerMenu = ComposerMenu.NONE
+                    headerMoreOpen = true
                 },
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .windowInsetsPadding(WindowInsets.statusBars)
-                    .padding(start = 16.dp, top = 12.dp),
-            )
-
-            ConnectionPill(
-                state = state.connection,
-                onClick = {
-                    focusManager.clearFocus()
-                    onOpenTeamPanel()
-                },
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .windowInsetsPadding(WindowInsets.statusBars)
-                    .padding(end = 16.dp, top = 15.dp),
+                    .padding(start = 16.dp, end = 16.dp, top = 12.dp),
             )
         }
 
@@ -1545,6 +1566,56 @@ fun ChatScreenContent(
             null -> Unit
         }
 
+        // 「更多」菜单：画在输入区与底部浮层之上，打开时点任意位置先收起；
+        // 卡片沿用输入框菜单的样式（22dp 圆角、surface、18dp 投影），贴右上角展开。
+        AnimatedVisibility(
+            visible = headerMoreOpen,
+            enter = fadeIn(tween(100)),
+            exit = fadeOut(tween(100)),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clickable(interactionSource = null, indication = null) {
+                        focusManager.clearFocus()
+                        headerMoreOpen = false
+                    },
+            )
+        }
+        AnimatedVisibility(
+            visible = headerMoreOpen,
+            // 从右上角（「更多」按钮一侧）缩放展开：略微回弹的 spring + 淡入，
+            // 收起时更快，避免从按钮下「啪」地弹出一整块内容。
+            enter = fadeIn(tween(120)) + scaleIn(
+                animationSpec = spring(
+                    dampingRatio = 0.82f,
+                    stiffness = Spring.StiffnessMediumLow,
+                ),
+                initialScale = 0.9f,
+                transformOrigin = TransformOrigin(1f, 0f),
+            ),
+            exit = fadeOut(tween(90)) + scaleOut(
+                animationSpec = tween(120),
+                targetScale = 0.94f,
+                transformOrigin = TransformOrigin(1f, 0f),
+            ),
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .windowInsetsPadding(WindowInsets.statusBars)
+                // 卡片顶边位置不变：投影空间从外层让进内层。
+                .padding(top = HeaderBarHeight + 12.dp + 8.dp - PopupShadowRoom),
+        ) {
+            Box(modifier = Modifier.padding(PopupShadowRoom)) {
+                HeaderMoreMenu(
+                    onOpenTeamPanel = {
+                        focusManager.clearFocus()
+                        headerMoreOpen = false
+                        onOpenTeamPanel()
+                    },
+                )
+            }
+        }
+
         ModalSidebar(
             open = sidebarOpen,
             onDismiss = onDismissSidebar,
@@ -1590,36 +1661,332 @@ fun ChatScreenContent(
     }
 }
 
-/** 顶部右侧的连接状态胶囊，点按打开右侧「团队协作」面板（左侧边栏走左上菜单按钮）。 */
+/** 顶部三段式导航条的高度：状态栏下方 12dp + 48dp，正好对应时间线的 60dp 顶部留白。 */
+private val HeaderBarHeight = 48.dp
+
+/** 「更多」菜单卡的圆角与输入框菜单保持一致（`ComposerMenuCard` 的 22dp）。 */
+private val HeaderMenuShape = RoundedCornerShape(22.dp)
+
+/**
+ * 顶部三段式导航：左侧边栏入口、中间当前会话信息、右侧「新建对话」与「更多」。
+ *
+ * 中间只承担展示（对话标题、项目文件夹名、设备在线状态），不接点击；
+ * 「新建对话」落在当前会话所属项目的文件夹里；「更多」先把团队协作收回来，
+ * 后续新功能继续往这个菜单里加。
+ */
 @Composable
-private fun ConnectionPill(
-    state: ConnectionState,
-    onClick: () -> Unit,
+private fun ChatTopBar(
+    state: ChatScreenState,
+    onOpenSidebar: () -> Unit,
+    onNewChat: (String?) -> Unit,
+    onOpenMore: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val currentProject = remember(state.projects, state.selectedSessionId) {
+        state.projects.firstOrNull { project ->
+            project.sessions.any { it.id == state.selectedSessionId }
+        }
+    }
+    // 新建会话还在等成员表追上时，分组里可能还没有它；按会话自带的 workspaceId
+    // 反查一次项目，标题和「新建对话」的目标文件夹都不会短暂退回「聊天」。
+    val sessionWorkspaceId = state.selectedSession?.workspaceId
+    val projectByWorkspace = remember(state.projects, sessionWorkspaceId) {
+        state.projects.firstOrNull { it.workspace?.key == sessionWorkspaceId }
+    }
+    val project = currentProject ?: projectByWorkspace
+    // 新建会话要落在当前会话所在项目的文件夹：优先项目分组，其次会话自带的
+    // workspaceId（成员表还没追上的窗口期），都没有时交给 repository 走默认工作区。
+    val workspaceId = project?.workspace?.key ?: sessionWorkspaceId
+    val sessionTitle = state.selectedSession
+        ?.let { session ->
+            if (session.isBlank) stringResource(R.string.new_chat) else session.displayTitle
+        }
+        ?: stringResource(R.string.new_chat)
+    val folderName = project?.title ?: SessionProject.ORPHAN_TITLE
+
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        SidebarMenuButton(onClick = onOpenSidebar, diameter = HeaderBarHeight)
+        Spacer(Modifier.width(8.dp))
+        SessionInfoCard(
+            title = sessionTitle,
+            folderName = folderName,
+            connection = state.connection,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(8.dp))
+        ChatHeaderActions(
+            onNewChat = { onNewChat(workspaceId) },
+            onOpenMore = onOpenMore,
+        )
+    }
+}
+
+/**
+ * 中间信息卡：第一行对话标题，第二行「文件夹 + 设备状态」。
+ *
+ * 文件夹名占满剩余宽度并按需省略，设备名定宽在右侧，保证窄屏也能同时看到三项。
+ */
+@Composable
+private fun SessionInfoCard(
+    title: String,
+    folderName: String,
+    connection: ConnectionState,
     modifier: Modifier = Modifier,
 ) {
     val colorScheme = MaterialTheme.colorScheme
-    val label = stringResource(R.string.team_panel_open)
+    val isDark = colorScheme.surface.luminance() < 0.35f
+
     Row(
         modifier = modifier
-            .heightIn(min = 32.dp)
+            .height(HeaderBarHeight)
+            .shadow(
+                elevation = 8.dp,
+                shape = CircleShape,
+                clip = false,
+                ambientColor = Color.Black.copy(alpha = 0.10f),
+                spotColor = Color.Black.copy(alpha = 0.14f),
+            )
             .clip(CircleShape)
             .background(colorScheme.surface)
-            .border(1.dp, colorScheme.outline.copy(alpha = 0.22f), CircleShape)
-            .clickable(onClickLabel = label, role = Role.Button, onClick = onClick)
-            .semantics { contentDescription = label }
-            .padding(horizontal = 12.dp, vertical = 7.dp),
+            .then(
+                if (isDark) {
+                    Modifier.border(1.dp, Color.White.copy(alpha = 0.08f), CircleShape)
+                } else {
+                    Modifier.border(1.dp, colorScheme.outline.copy(alpha = 0.14f), CircleShape)
+                }
+            )
+            .padding(start = 14.dp, end = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        GatewayStatusDot(phase = state.phase, size = 8.dp)
-        Spacer(Modifier.width(7.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                color = colorScheme.onSurface,
+                fontSize = 13.sp,
+                lineHeight = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(2.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = MiuixIcons.Regular.Folder,
+                    contentDescription = null,
+                    tint = colorScheme.onSurfaceVariant.copy(alpha = 0.9f),
+                    modifier = Modifier.size(12.dp),
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    text = folderName,
+                    color = colorScheme.onSurfaceVariant,
+                    fontSize = 11.sp,
+                    lineHeight = 14.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(8.dp))
+                DeviceStatus(connection = connection)
+            }
+        }
+    }
+}
+
+/** 设备状态：显示器图标右下角贴一个状态点，后面跟网关自报的设备名。 */
+@Composable
+private fun DeviceStatus(
+    connection: ConnectionState,
+    modifier: Modifier = Modifier,
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    val dotColor = when (connection.phase) {
+        ConnectionPhase.CONNECTED -> Color(0xFF34C759)
+        ConnectionPhase.CONNECTING, ConnectionPhase.RECONNECTING -> Color(0xFFFF9F0A)
+        ConnectionPhase.ERROR -> Color(0xFFFF3B30)
+        ConnectionPhase.IDLE -> colorScheme.onSurfaceVariant
+    }
+    val glyphColor = colorScheme.onSurfaceVariant.copy(alpha = 0.85f)
+
+    Row(modifier = modifier, verticalAlignment = Alignment.CenterVertically) {
+        Box(modifier = Modifier.size(13.dp)) {
+            Canvas(modifier = Modifier.matchParentSize()) {
+                val stroke = 1.dp.toPx()
+                val screenBottom = size.height * 0.64f
+                drawRoundRect(
+                    color = glyphColor,
+                    topLeft = Offset(stroke / 2f, stroke / 2f),
+                    size = Size(size.width - stroke, screenBottom - stroke / 2f),
+                    cornerRadius = CornerRadius(2.dp.toPx()),
+                    style = Stroke(width = stroke),
+                )
+                drawLine(
+                    color = glyphColor,
+                    start = Offset(size.width * 0.24f, size.height * 0.88f),
+                    end = Offset(size.width * 0.76f, size.height * 0.88f),
+                    strokeWidth = stroke,
+                    cap = androidx.compose.ui.graphics.StrokeCap.Round,
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .offset(x = 2.dp, y = 2.dp)
+                    .size(6.dp)
+                    .background(colorScheme.surface, CircleShape)
+                    .padding(1.dp)
+                    .background(dotColor, CircleShape),
+            )
+        }
+        Spacer(Modifier.width(3.dp))
         Text(
-            text = state.displayName,
-            color = colorScheme.onSurface,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Medium,
+            text = connection.displayName,
+            color = colorScheme.onSurface.copy(alpha = 0.92f),
+            fontSize = 11.sp,
+            lineHeight = 14.sp,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.widthIn(max = 120.dp),
+            modifier = Modifier.widthIn(max = 78.dp),
+        )
+    }
+}
+
+/**
+ * 右侧操作胶囊：铅笔「新建对话」+ 竖点「更多」。
+ *
+ * 「更多」下拉菜单先放团队协作（原先靠右上连接胶囊打开），后面继续往下加。
+ */
+@Composable
+private fun ChatHeaderActions(
+    onNewChat: () -> Unit,
+    onOpenMore: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    val isDark = colorScheme.surface.luminance() < 0.35f
+
+    Row(
+        modifier = modifier
+            .height(HeaderBarHeight)
+            .shadow(
+                elevation = 8.dp,
+                shape = CircleShape,
+                clip = false,
+                ambientColor = Color.Black.copy(alpha = 0.10f),
+                spotColor = Color.Black.copy(alpha = 0.14f),
+            )
+            .clip(CircleShape)
+            .background(colorScheme.surface)
+            .then(
+                if (isDark) {
+                    Modifier.border(1.dp, Color.White.copy(alpha = 0.08f), CircleShape)
+                } else {
+                    Modifier.border(1.dp, colorScheme.outline.copy(alpha = 0.14f), CircleShape)
+                }
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        HeaderIconButton(
+            iconVector = MiuixIcons.Regular.Edit,
+            label = stringResource(R.string.header_new_chat),
+            onClick = onNewChat,
+            modifier = Modifier
+                .width(48.dp)
+                .height(HeaderBarHeight),
+            iconSize = 19.dp,
+        )
+        HeaderIconButton(
+            iconVector = MiuixIcons.Regular.More,
+            label = stringResource(R.string.header_more),
+            onClick = onOpenMore,
+            modifier = Modifier
+                .width(48.dp)
+                .height(HeaderBarHeight),
+            iconSize = 18.dp,
+        )
+    }
+}
+
+/**
+ * 「更多」下拉卡片：和输入框的模型 / 权限菜单共用一套外观（22dp 圆角、surface 背景、
+ * 18dp 投影、18dp 横向内边距、15sp 标题）。
+ *
+ * 行内只保留左侧图标 + 名称（不带说明和右侧箭头），与桌面端会话「更多」菜单一致。
+ * 第一项是团队协作（原先靠右上连接胶囊打开），后续功能继续往下加。
+ */
+@Composable
+private fun HeaderMoreMenu(
+    onOpenTeamPanel: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colorScheme = MaterialTheme.colorScheme
+
+    Surface(
+        modifier = modifier
+            .width(236.dp)
+            .popupShadow(HeaderMenuShape),
+        shape = HeaderMenuShape,
+        color = colorScheme.surface,
+        contentColor = colorScheme.onSurface,
+    ) {
+        Column(modifier = Modifier.padding(vertical = 8.dp)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(
+                        onClickLabel = stringResource(R.string.header_more_team),
+                        role = Role.Button,
+                        onClick = onOpenTeamPanel,
+                    )
+                    .padding(horizontal = 18.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = MiuixIcons.Regular.Community,
+                    contentDescription = null,
+                    tint = colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp),
+                )
+                Spacer(Modifier.width(12.dp))
+                Text(
+                    text = stringResource(R.string.header_more_team),
+                    color = colorScheme.onSurface,
+                    fontSize = 15.sp,
+                    lineHeight = 20.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+
+/** 顶部胶囊里的图标按钮：整块可点，只画图标。 */
+@Composable
+private fun HeaderIconButton(
+    iconVector: ImageVector,
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    iconSize: androidx.compose.ui.unit.Dp = 19.dp,
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    Box(
+        modifier = modifier
+            .clickable(onClickLabel = label, role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = label },
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = iconVector,
+            contentDescription = null,
+            tint = colorScheme.onSurface,
+            modifier = Modifier.size(iconSize),
         )
     }
 }
