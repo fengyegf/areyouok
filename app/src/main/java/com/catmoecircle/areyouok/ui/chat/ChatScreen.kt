@@ -146,6 +146,8 @@ import com.catmoecircle.areyouok.ui.settings.openTaskChannelSettings
 import com.catmoecircle.areyouok.ui.settings.WorkStepDisplay
 import com.catmoecircle.areyouok.ui.settings.WorkStepFoldedReplies
 import com.catmoecircle.areyouok.ui.theme.AreYouOKTheme
+import com.catmoecircle.areyouok.ui.theme.PopupShadowRoom
+import com.catmoecircle.areyouok.ui.theme.popupShadow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
@@ -1411,9 +1413,17 @@ fun ChatScreenContent(
                 .windowInsetsPadding(WindowInsets.statusBars)
                 .windowInsetsPadding(WindowInsets.navigationBars.exclude(WindowInsets.ime))
                 .windowInsetsPadding(WindowInsets.ime)
-                .padding(bottom = 124.dp, start = 12.dp, end = 12.dp),
+                // 菜单底边到输入区的距离保持不变：投影空间从外层让进内层，卡片位置不动。
+                .padding(bottom = 124.dp - PopupShadowRoom),
         ) {
-            Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+            // 投影空间必须留在动画层内部：淡入/上滑期间内容按边界裁剪，
+            // 留白不够时 12dp 投影上下会被切成直边，也就是弹出瞬间那圈黑色截断方框。
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(PopupShadowRoom),
+                contentAlignment = Alignment.CenterEnd,
+            ) {
                 when (shownMenu) {
                     ComposerMenu.MODEL -> {
                         val selection = currentSelection
@@ -1721,7 +1731,8 @@ private fun ChatComposerDock(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 18.dp, vertical = 6.dp),
+                            // 同样给投影留空间：这两个菜单也走淡入/上滑动画。
+                            .padding(PopupShadowRoom),
                         contentAlignment = Alignment.Center,
                     ) {
                         GoalActionMenu(
@@ -1743,7 +1754,7 @@ private fun ChatComposerDock(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 18.dp, vertical = 6.dp),
+                        .padding(PopupShadowRoom),
                     contentAlignment = Alignment.Center,
                 ) {
                     ComposerSendModeMenu(

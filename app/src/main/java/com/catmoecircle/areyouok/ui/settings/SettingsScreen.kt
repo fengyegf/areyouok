@@ -82,7 +82,9 @@ import com.catmoecircle.areyouok.gateway.repository.ConnectionState
 import com.catmoecircle.areyouok.ui.gateway.connectionLinkLabel
 import com.catmoecircle.areyouok.ui.theme.AreYouOKTheme
 import com.catmoecircle.areyouok.ui.theme.CanvasLight
+import com.catmoecircle.areyouok.ui.theme.PopupShadowRoom
 import com.catmoecircle.areyouok.ui.theme.SettingsCanvasLight
+import com.catmoecircle.areyouok.ui.theme.popupShadow
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.Back
@@ -655,6 +657,9 @@ private fun <T> WorkStepSelectorRow(
     var expanded by remember { mutableStateOf(false) }
     val density = LocalDensity.current
     val gapPx = remember(density) { with(density) { 6.dp.roundToPx() } }
+    // 浮层里卡片四周给投影留的空白，定位时按卡片矩形算，卡片才不会因为留白跑偏。
+    val roomPx = remember(density) { with(density) { PopupShadowRoom.roundToPx() } }
+    val optionMenuShape = remember { RoundedCornerShape(18.dp) }
 
     Box {
         Row(
@@ -710,30 +715,35 @@ private fun <T> WorkStepSelectorRow(
                 }
 
                 if (expanded) {
+                    // Popup 是按内容尺寸开独立窗口的，投影画在窗口外会被直接切掉；
+                    // 卡片四周先让出 PopupShadowRoom，投影才有地方落。
                     Popup(
                         onDismissRequest = { expanded = false },
                         properties = PopupProperties(focusable = true),
-                        popupPositionProvider = remember(gapPx) {
-                            SettingsRowMenuPositionProvider(gapPx)
+                        popupPositionProvider = remember(gapPx, roomPx) {
+                            SettingsRowMenuPositionProvider(gapPx, roomPx)
                         },
                     ) {
-                        Surface(
-                            modifier = Modifier.width(210.dp),
-                            shape = RoundedCornerShape(18.dp),
-                            color = colorScheme.surface,
-                            contentColor = colorScheme.onSurface,
-                            shadowElevation = 14.dp,
-                        ) {
-                            Column(modifier = Modifier.padding(vertical = 6.dp)) {
-                                options.forEach { option ->
-                                    WorkStepPickerRow(
-                                        label = optionLabel(option),
-                                        selected = option == selected,
-                                        onClick = {
-                                            expanded = false
-                                            onSelect(option)
-                                        },
-                                    )
+                        Box(modifier = Modifier.padding(PopupShadowRoom)) {
+                            Surface(
+                                modifier = Modifier
+                                    .width(210.dp)
+                                    .popupShadow(optionMenuShape),
+                                shape = optionMenuShape,
+                                color = colorScheme.surface,
+                                contentColor = colorScheme.onSurface,
+                            ) {
+                                Column(modifier = Modifier.padding(vertical = 6.dp)) {
+                                    options.forEach { option ->
+                                        WorkStepPickerRow(
+                                            label = optionLabel(option),
+                                            selected = option == selected,
+                                            onClick = {
+                                                expanded = false
+                                                onSelect(option)
+                                            },
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -744,22 +754,35 @@ private fun <T> WorkStepSelectorRow(
     }
 }
 
-/** 把档位浮层贴在当前值下方并右对齐；下方空间不足时翻到上方。 */
-private class SettingsRowMenuPositionProvider(private val gapPx: Int) : PopupPositionProvider {
+/**
+ * 把档位浮层贴在当前值下方并右对齐；下方空间不足时翻到上方。
+ *
+ * [popupContentSize] 含四周为投影预留的 [PopupShadowRoom]，所以对齐要按卡片本身算
+ * （内容四边各收 [roomPx]），否则卡片会整体偏出去一截。
+ */
+private class SettingsRowMenuPositionProvider(
+    private val gapPx: Int,
+    private val roomPx: Int,
+) : PopupPositionProvider {
     override fun calculatePosition(
         anchorBounds: IntRect,
         windowSize: IntSize,
         layoutDirection: LayoutDirection,
         popupContentSize: IntSize,
     ): IntOffset {
-        val maxX = (windowSize.width - popupContentSize.width - gapPx).coerceAtLeast(gapPx)
-        val x = (anchorBounds.right - popupContentSize.width).coerceIn(gapPx, maxX)
+        val cardWidth = (popupContentSize.width - roomPx * 2).coerceAtLeast(0)
+        val cardHeight = (popupContentSize.height - roomPx * 2).coerceAtLeast(0)
+        val maxX = (windowSize.width - cardWidth - gapPx).coerceAtLeast(gapPx)
+        val cardX = (anchorBounds.right - cardWidth).coerceIn(gapPx, maxX)
         val below = anchorBounds.bottom + gapPx
-        val y = if (below + popupContentSize.height <= windowSize.height - gapPx) {
+        val cardY = if (below + cardHeight <= windowSize.height - gapPx) {
             below
         } else {
-            (anchorBounds.top - gapPx - popupContentSize.height).coerceAtLeast(gapPx)
+            (anchorBounds.top - gapPx - cardHeight).coerceAtLeast(gapPx)
         }
+        // 连同留白一起收回窗口内，避免贴边时阴影被窗口边界再切一次。
+        val x = (cardX - roomPx).coerceIn(0, (windowSize.width - popupContentSize.width).coerceAtLeast(0))
+        val y = (cardY - roomPx).coerceIn(0, (windowSize.height - popupContentSize.height).coerceAtLeast(0))
         return IntOffset(x, y)
     }
 }

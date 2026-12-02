@@ -58,6 +58,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.catmoecircle.areyouok.R
+import com.catmoecircle.areyouok.ui.theme.PopupCardShape
+import com.catmoecircle.areyouok.ui.theme.popupShadow
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.ChevronForward
 import top.yukonga.miuix.kmp.icon.extended.Info
@@ -221,11 +223,13 @@ fun ComposerMenuCard(
     Surface(
         modifier = modifier
             .fillMaxWidth(0.94f)
-            .widthIn(max = 340.dp),
-        shape = RoundedCornerShape(22.dp),
+            .widthIn(max = 340.dp)
+            // 投影走统一的 popupShadow：柔和、随主题收敛；卡片四周的空白由外层
+            // 容器的 PopupShadowRoom 让出（见 ChatScreen 里的菜单容器）。
+            .popupShadow(),
+        shape = PopupCardShape,
         color = colorScheme.surface,
         contentColor = colorScheme.onSurface,
-        shadowElevation = 18.dp,
     ) {
         Column(
             modifier = Modifier
