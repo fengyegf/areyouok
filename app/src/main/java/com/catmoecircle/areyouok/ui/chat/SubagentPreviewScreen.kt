@@ -72,6 +72,8 @@ fun SubagentPreviewScreen(
     onTranslate: (ChatMessage) -> Unit = {},
     onRetryTranslate: (ChatMessage) -> Unit = onTranslate,
     imageFetcher: ImageFetcher? = null,
+    /** 模型引用 → 显示名（中途换模型的通知用）；不提供时原样显示引用。 */
+    modelLabel: (String) -> String = { it },
 ) {
     val colorScheme = MaterialTheme.colorScheme
 
@@ -106,6 +108,7 @@ fun SubagentPreviewScreen(
                 onLoadOlder = {},
                 sessionId = preview.sessionId,
                 imageFetcher = imageFetcher,
+                modelLabel = modelLabel,
                 modifier = Modifier
                     .fillMaxSize()
                     .windowInsetsPadding(WindowInsets.navigationBars)

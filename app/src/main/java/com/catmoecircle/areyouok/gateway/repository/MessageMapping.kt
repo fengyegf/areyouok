@@ -89,6 +89,12 @@ internal object MessageMapping {
      */
     fun userRole(message: Message): ChatRole? {
         val kind = message.source?.kind
+        // 中途换模型的通知：正文是 `[model changed: …]`，不是用户输入。网关漏了
+        // `source` 时也要画成系统通知行（UI 会把它排成一行「模型已从 A 更改为 B。」），
+        // 绝不能落进用户气泡，也不能被当成纯上下文丢掉。
+        if (kind != "user" && parseModelSwitchNotice(message.text) != null) {
+            return ChatRole.SYSTEM
+        }
         // `<system-reminder>` 包裹的是模型侧上下文（工作区指令、技能目录、重复调用提醒…），
         // 不是对话内容。按文本兜底：DSH 以后新增上下文来源（kind 不认识）时也不会漏进时间线；
         // 真人消息（kind == "user"）不参与这条过滤，避免误伤用户自己输入的尖括号文本。

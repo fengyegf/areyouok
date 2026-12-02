@@ -120,6 +120,9 @@ internal fun Message.toTimelineMessages(): List<ChatMessage> {
         kind == KIND_TOOL_CALL -> text.takeIf { it.isNotBlank() }
         else -> null
     }
+    // 中途换模型的通知（DSH 的 `[model changed: …]`）不画成整段英文灰字：
+    // 解析出旧/新模型引用，时间线据此显示「模型已从 A 更改为 B。」。
+    val modelSwitch = if (role == ChatRole.SYSTEM) parseModelSwitchNotice(text) else null
     val baseId = id ?: seq?.let { "seq-$it" } ?: "history-${text.hashCode()}"
 
     val messages = ArrayList<ChatMessage>(2)
@@ -146,6 +149,7 @@ internal fun Message.toTimelineMessages(): List<ChatMessage> {
             files = files,
             // 子代理结算通知的结束原因：桌面端据此显示「已完成 / 已停止 / 失败」。
             stopReason = if (role == ChatRole.SYSTEM) source?.stopReason else null,
+            modelSwitch = modelSwitch,
         )
     }
     return messages

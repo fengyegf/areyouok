@@ -94,6 +94,13 @@ data class ChatMessage(
      * 和「子智能体执行失败 / 已停止」区分开（对齐桌面端的 turn-trigger 卡片）。
      */
     val stopReason: String? = null,
+    /**
+     * 中途更换模型的通知解析结果（DSH 的 `[model changed: …]` 系统提示）。
+     *
+     * 仅 [ChatRole.SYSTEM] 使用：有值时时间线不画整段英文灰字，改画一行
+     * 「模型已从 A 更改为 B。」（对齐桌面端）。
+     */
+    val modelSwitch: ModelSwitchNotice? = null,
 )
 
 enum class NoticeLevel { INFO, WARN, ERROR }

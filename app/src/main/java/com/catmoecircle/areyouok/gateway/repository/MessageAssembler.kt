@@ -205,6 +205,7 @@ class MessageAssembler {
             meta = message.kind,
             images = images,
             files = files,
+            modelSwitch = if (role == ChatRole.SYSTEM) parseModelSwitchNotice(text) else null,
         )
         return insert(row, seq)
     }
@@ -520,6 +521,8 @@ class MessageAssembler {
             time = message.time,
             meta = meta,
             stopReason = message.source?.stopReason,
+            // 中途换模型的通知：解析出旧/新模型引用，时间线画成一行「模型已从 A 更改为 B。」。
+            modelSwitch = parseModelSwitchNotice(message.text),
         )
         return insert(row, seq)
     }

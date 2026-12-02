@@ -44,7 +44,9 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -78,9 +80,11 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import com.catmoecircle.areyouok.R
 import com.catmoecircle.areyouok.gateway.repository.ChatMessage
 import com.catmoecircle.areyouok.gateway.repository.ChatRole
+import com.catmoecircle.areyouok.gateway.repository.ModelSwitchNotice
 import com.catmoecircle.areyouok.gateway.repository.ThinkingTranslation
 import com.catmoecircle.areyouok.gateway.repository.toolPathFileName
 import com.catmoecircle.areyouok.gateway.repository.translationParagraphCount
@@ -99,6 +103,8 @@ import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.ChevronForward
 import top.yukonga.miuix.kmp.icon.extended.Community
 import top.yukonga.miuix.kmp.icon.extended.Contacts
+import top.yukonga.miuix.kmp.icon.extended.Info
+import top.yukonga.miuix.kmp.icon.extended.Layers
 import top.yukonga.miuix.kmp.icon.extended.Send
 
 private val UserBubbleShape = RoundedCornerShape(18.dp, 18.dp, 6.dp, 18.dp)
@@ -131,8 +137,9 @@ private val ScrollToBottomClearance = 104.dp
  *   运行中分组标题显示实时活动（「正在运行命令 · git status」），结束后显示完成摘要
  *   （「已读取文件、执行了命令」）；分组默认收起，点按展开；
  * - 「详细」档运行中逐条展示、结束后折叠，「完全展开」档不分组；
- * - system：系统通知。子代理结算 / 代理消息 / 团队消息画成桌面端那种可折叠的
- *   turn-trigger 卡片（「子智能体已完成任务 · 14:57」，展开看通知原文）；
+ * - system：系统通知。中途换模型的通知只占一行「模型已从 A 更改为 B。」（点开看说明）；
+ *   子代理结算 / 代理消息 / 团队消息画成桌面端那种可折叠的 turn-trigger 卡片
+ *   （「子智能体已完成任务 · 14:57」，展开看通知原文）；
  *   其它来源仍是折叠灰字行——它永远不会画成用户自己的话；
  * - 顶部还有更早历史时（[hasOlder]）滚到顶自动加载上一页，并保持阅读位置。
  *
@@ -160,6 +167,13 @@ fun MessageTimeline(
     sessionId: String? = null,
     /** 按需取图（不落盘）；null 时不加载图片，只留文字。 */
     imageFetcher: ImageFetcher? = null,
+    /**
+     * 模型引用（`provider/model`）→ 显示名（`模型名 · 提供方`）。
+     *
+     * 中途换模型的通知里只有 wire 引用，UI 用它换成目录里的好看名字；
+     * 不提供时原样显示引用（子代理预览这类没有目录的地方也能编过）。
+     */
+    modelLabel: (String) -> String = { it },
     modifier: Modifier = Modifier,
 ) {
     val listState = rememberLazyListState()
@@ -317,6 +331,7 @@ fun MessageTimeline(
                             translations = translations,
                             onTranslate = onTranslate,
                             onRetryTranslate = onRetryTranslate,
+                            modelLabel = modelLabel,
                         )
                         is TimelineEntry.WorkGroup -> WorkGroupCard(
                             group = entry,
@@ -512,6 +527,7 @@ private fun MessageRow(
     translations: Map<String, ThinkingTranslation>,
     onTranslate: (ChatMessage) -> Unit,
     onRetryTranslate: (ChatMessage) -> Unit,
+    modelLabel: (String) -> String,
 ) {
     when (message.role) {
         ChatRole.USER -> UserBubble(message)
@@ -526,8 +542,15 @@ private fun MessageRow(
         )
         ChatRole.TOOL -> ToolStepRow(message, workStepDisplay, live)
         ChatRole.SYSTEM -> {
+            // 中途换模型的通知：桌面端只显示一行「模型已从 A 更改为 B。」，
+            // 默认展开成整段英文灰字既难读也占满一屏（真机现象）。
+            val modelSwitch = message.modelSwitch
             val trigger = turnTriggerOf(message.meta, message.stopReason)
-            if (trigger != null) TurnTriggerCard(message, trigger) else SystemLine(message)
+            when {
+                modelSwitch != null -> ModelSwitchLine(message, modelSwitch, modelLabel)
+                trigger != null -> TurnTriggerCard(message, trigger)
+                else -> SystemLine(message)
+            }
         }
         ChatRole.QUESTION -> AnsweredQuestionCard(message)
     }
@@ -1384,6 +1407,115 @@ private fun SystemLine(message: ChatMessage) {
                 .background(colorScheme.surfaceVariant.copy(alpha = 0.28f))
                 .padding(horizontal = 10.dp, vertical = 5.dp),
         )
+    }
+}
+
+/**
+ * 中途换模型的通知（对齐桌面端）：一行「图标 + 模型已从 A 更改为 B。+ ⓘ」。
+ *
+ * 旧实现把 DSH 的整段英文提示原样铺成系统灰字，既看不出换了什么模型，又占满屏幕
+ * （真机现象）。这里只留一句话：模型引用换成目录里的显示名（换不到就原样显示），
+ * 点这一行或右侧 ⓘ 看说明。
+ */
+@Composable
+private fun ModelSwitchLine(
+    message: ChatMessage,
+    notice: ModelSwitchNotice,
+    modelLabel: (String) -> String,
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    var infoOpen by rememberSaveable(message.id, key = "model-switch#${message.id}") {
+        mutableStateOf(false)
+    }
+    val from = modelLabel(notice.from)
+    val to = modelLabel(notice.to)
+    val infoLabel = stringResource(R.string.chat_model_switch_info)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClickLabel = infoLabel, role = Role.Button) { infoOpen = true }
+            .padding(horizontal = 4.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            imageVector = MiuixIcons.Regular.Layers,
+            contentDescription = null,
+            tint = colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+            modifier = Modifier.size(14.dp),
+        )
+        Spacer(Modifier.width(7.dp))
+        Text(
+            text = stringResource(R.string.chat_model_switch_notice, from, to),
+            color = colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+            fontSize = 12.sp,
+            lineHeight = 18.sp,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(6.dp))
+        Icon(
+            imageVector = MiuixIcons.Regular.Info,
+            contentDescription = infoLabel,
+            tint = colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+            modifier = Modifier.size(13.dp),
+        )
+    }
+    if (infoOpen) {
+        ModelSwitchInfoDialog(
+            from = from,
+            to = to,
+            onDismiss = { infoOpen = false },
+        )
+    }
+}
+
+/** 模型切换说明：之前的回复由旧模型生成，这一轮起的回复由新模型生成。 */
+@Composable
+private fun ModelSwitchInfoDialog(
+    from: String,
+    to: String,
+    onDismiss: () -> Unit,
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(26.dp),
+            color = colorScheme.surface,
+            contentColor = colorScheme.onSurface,
+            shadowElevation = 24.dp,
+        ) {
+            Column(modifier = Modifier.padding(22.dp)) {
+                Text(
+                    text = stringResource(R.string.chat_model_switch_title),
+                    color = colorScheme.onSurface,
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    text = stringResource(R.string.chat_model_switch_body, from, to),
+                    color = colorScheme.onSurfaceVariant,
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp,
+                )
+                Spacer(Modifier.height(16.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text(
+                            text = stringResource(R.string.chat_model_switch_confirm),
+                            color = colorScheme.primary,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 

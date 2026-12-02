@@ -141,10 +141,10 @@ import com.catmoecircle.areyouok.gateway.repository.SubagentPreview
 import com.catmoecircle.areyouok.gateway.repository.ConnectionState
 import com.catmoecircle.areyouok.gateway.repository.ConnectionPhase
 import com.catmoecircle.areyouok.gateway.repository.ThinkingTranslation
+import com.catmoecircle.areyouok.gateway.repository.modelReferenceLabel
 import com.catmoecircle.areyouok.gateway.service.GatewayService
 import com.catmoecircle.areyouok.gateway.transport.GatewayEndpoint
 import com.catmoecircle.areyouok.gateway.transport.toUserMessage
-import com.catmoecircle.areyouok.ui.gateway.GatewayStatusDot
 import com.catmoecircle.areyouok.ui.gateway.InterventionDock
 import com.catmoecircle.areyouok.ui.gateway.ImageFetcher
 import com.catmoecircle.areyouok.ui.gateway.MessageTimeline
@@ -1083,6 +1083,12 @@ fun ChatScreenContent(
         state.modelCatalog.model(selection.provider, selection.model)
     }
     val currentModelLabel = currentModel?.displayName ?: currentSelection?.model.orEmpty()
+    // 时间线里「中途换模型」的通知只有 wire 引用（provider/model），显示前按目录
+    // 换成人能读的名字（模型名 · 提供方）；目录里没有时原样返回引用。
+    val modelNameOf: (String) -> String = remember(state.modelCatalog) {
+        val catalog = state.modelCatalog
+        { reference -> modelReferenceLabel(reference, catalog) }
+    }
     val currentEffort = currentSelection?.reasoningEffort ?: currentModel?.defaultEffort
     val currentEffortOptions = composerEffortOptions(currentModel?.efforts.orEmpty())
     val currentEffortLabel = currentEffort?.let { id ->
@@ -1242,6 +1248,7 @@ fun ChatScreenContent(
                 onLoadOlder = onLoadOlder,
                 sessionId = state.selectedSessionId,
                 imageFetcher = imageFetcher,
+                modelLabel = modelNameOf,
                 modifier = Modifier
                     .fillMaxSize()
                     .windowInsetsPadding(WindowInsets.statusBars)
@@ -1656,6 +1663,7 @@ fun ChatScreenContent(
                 onTranslate = onTranslate,
                 onRetryTranslate = onRetryTranslate,
                 imageFetcher = imageFetcher,
+                modelLabel = modelNameOf,
             )
         }
     }

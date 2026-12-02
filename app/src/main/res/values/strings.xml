@@ -270,6 +270,13 @@
     <string name="turn_trigger_expand">展开通知</string>
     <string name="turn_trigger_collapse">收起通知</string>
 
+    <!-- 中途换模型的通知：一行「模型已从 A 更改为 B。」，点开看说明 -->
+    <string name="chat_model_switch_notice">模型已从 %1$s 更改为 %2$s。</string>
+    <string name="chat_model_switch_info">查看模型切换说明</string>
+    <string name="chat_model_switch_title">中途更换了模型</string>
+    <string name="chat_model_switch_body">此提示之前的回复由 %1$s 生成，之后的最新回复由 %2$s 生成。</string>
+    <string name="chat_model_switch_confirm">知道了</string>
+
     <string name="gateway_history_loading">加载更早的消息…</string>
     <string name="gateway_history_load">加载更早的消息</string>
     <string name="chat_scroll_to_bottom">回到底部</string>
