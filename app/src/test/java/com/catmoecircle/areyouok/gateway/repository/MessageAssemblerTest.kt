@@ -339,4 +339,128 @@ class MessageAssemblerTest {
         assertEquals("completed", row.stopReason)
         assertEquals(1_700_000_000_000, row.time)
     }
+
+    @Test
+    fun `late arriving user message is inserted before newer tool rows`() {
+        val assembler = MessageAssembler()
+        assembler.appendTool(toolName = "pwsh", callId = "c1", summary = "done", seq = 20)
+        assembler.appendTool(toolName = "pwsh", callId = "c2", summary = "done", seq = 21)
+
+        // 重连后才补发到首条用户消息（seq 比工具行小）：必须回到工具行前面，
+        // 而不是甩到末尾（真机现象：工具卡跑到第一条对话上方/下方）。
+        assertTrue(assembler.appendFull(Message(seq = 10, role = "user", text = "看下渲染")))
+
+        assertEquals(
+            listOf(ChatRole.USER, ChatRole.TOOL, ChatRole.TOOL),
+            assembler.snapshot().map { it.role },
+        )
+    }
+
+    @Test
+    fun `replayed tool result lands before the final reply instead of after it`() {
+        val assembler = MessageAssembler()
+        assembler.reset(
+            listOf(
+                ChatMessage(id = "seq-10", role = ChatRole.USER, text = "跑一下测试", seq = 10),
+                ChatMessage(id = "seq-30", role = ChatRole.ASSISTANT, text = "已经跑完了", seq = 30),
+            ),
+        )
+
+        // 回答结束后才补发到这一轮的工具结果（seq 落在两条消息之间）。
+        assertTrue(
+            assembler.appendTool(
+                toolName = "pwsh",
+                callId = "c1",
+                summary = "exit 0",
+                seq = 20,
+                running = false,
+            ),
+        )
+
+        assertEquals(
+            listOf(ChatRole.USER, ChatRole.TOOL, ChatRole.ASSISTANT),
+            assembler.snapshot().map { it.role },
+        )
+    }
+
+    @Test
+    fun `replayed result does not duplicate an already merged history pair`() {
+        val assembler = MessageAssembler()
+        assembler.reset(
+            listOf(
+                ChatMessage(id = "seq-10", role = ChatRole.USER, text = "跑一下测试", seq = 10),
+                ChatMessage(id = "tool-call-seq-20", role = ChatRole.TOOL, text = "exit 0", seq = 20, meta = "pwsh"),
+                ChatMessage(id = "seq-30", role = ChatRole.ASSISTANT, text = "跑完了", seq = 30),
+            ),
+        )
+
+        // 历史行保留的是调用的 seq（20），补发的结果事件带的是结果的 seq（21）：
+        // 按 seq 对不上，但这一对已经合并过，不能再新起一行。
+        assertFalse(
+            assembler.appendTool(
+                toolName = "pwsh",
+                callId = null,
+                summary = "exit 0",
+                seq = 21,
+                mergeWithPending = true,
+                running = false,
+            ),
+        )
+        assertEquals(3, assembler.snapshot().size)
+    }
+
+    @Test
+    fun `live result does not merge into a pending call from a previous turn`() {
+        val assembler = MessageAssembler()
+        assembler.reset(
+            listOf(
+                ChatMessage(id = "u1", role = ChatRole.USER, text = "第一轮", seq = 10),
+                // 上一轮的调用结果丢了：这一行一直空着。
+                ChatMessage(id = "tool-call-seq-11", role = ChatRole.TOOL, text = "", seq = 11, meta = "edit"),
+                ChatMessage(id = "u2", role = ChatRole.USER, text = "第二轮", seq = 20),
+                ChatMessage(id = "c2", role = ChatRole.TOOL, text = "", seq = 21, meta = "pwsh", callId = "c2", running = true),
+            ),
+        )
+
+        assertTrue(
+            assembler.appendTool(
+                toolName = null,
+                callId = "other",
+                summary = "new output",
+                seq = 22,
+                mergeWithPending = true,
+                running = false,
+            ),
+        )
+
+        val rows = assembler.snapshot()
+        // 结果落在本轮，上一轮那张空卡保持原样，不会把两轮的输出串到一起。
+        assertEquals("", rows.first { it.id == "tool-call-seq-11" }.text)
+        assertEquals("new output", rows.last().text)
+    }
+
+    @Test
+    fun `finishStreaming settles running tool rows`() {
+        val assembler = MessageAssembler()
+        assembler.appendTool(toolName = "pwsh", callId = "c1", summary = null, seq = 1, running = true)
+
+        assembler.finishStreaming()
+
+        assertFalse(assembler.snapshot().single().running)
+    }
+
+    @Test
+    fun `event older than the loaded window is dropped instead of pinned to the timeline`() {
+        val assembler = MessageAssembler()
+        assembler.reset(
+            listOf(
+                ChatMessage(id = "seq-100", role = ChatRole.USER, text = "窗口里第一条", seq = 100),
+                ChatMessage(id = "seq-101", role = ChatRole.ASSISTANT, text = "回复", seq = 101),
+            ),
+        )
+
+        // 比窗口里最早一条还旧的事件属于已经翻过去的历史，塞进来就会跑到第一条上方。
+        assertFalse(assembler.appendFull(Message(seq = 5, role = "user", text = "更早的历史")))
+        assertEquals(2, assembler.snapshot().size)
+    }
 }

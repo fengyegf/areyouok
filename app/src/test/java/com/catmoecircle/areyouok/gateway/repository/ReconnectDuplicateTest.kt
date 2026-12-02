@@ -187,4 +187,90 @@ class ReconnectDuplicateTest {
         assertTrue(assembler.appendFull(other))
         assertEquals(2, assembler.snapshot().size)
     }
+
+    /**
+     * 真机问题：回答已经结束后，重连补发的工具结果又在时间线底部挂了一张工具卡。
+     *
+     * 历史里调用与结果已经合并成一行（保留调用的 seq），补发的结果事件带的是结果的
+     * seq，按 seq 对不上；它必须被识别成同一对并丢掉，而不是新起一行。
+     */
+    @Test
+    fun `replayed tool result after the answer does not dangle below the timeline`() = runTest {
+        val transport = FakeTransport().apply {
+            fakeApi.sessions = listOf(SessionSummary(id = "s1", title = "T"))
+            fakeApi.messagesPage = MessagesPage(
+                messages = listOf(
+                    Message(seq = 41, role = "user", text = "构建一下"),
+                    Message(seq = 42, role = "tool", text = "pwsh", kind = "tool.call"),
+                    Message(seq = 43, role = "tool", text = "exit 0", kind = "tool.result"),
+                    Message(seq = 44, role = "assistant", text = "构建完成"),
+                ),
+            )
+        }
+        val testScope = scope(StandardTestDispatcher(testScheduler))
+        val repository = GatewayRepository(transport, testScope)
+        repository.connect(endpoint)
+        advanceUntilIdle()
+
+        assertEquals(
+            listOf(ChatRole.USER, ChatRole.TOOL, ChatRole.ASSISTANT),
+            repository.messages.value.map { it.role },
+        )
+        assertEquals("exit 0", repository.messages.value.first { it.role == ChatRole.TOOL }.text)
+
+        transport.emit(StreamUpdate.Ready(ReadyFrame(seq = 120)))
+        transport.emitEvent(
+            seq = 101,
+            kind = "tool.result",
+            data = buildJsonObject {
+                put("sessionId", "s1")
+                put("seq", 43)
+                put("text", "exit 0")
+            },
+        )
+        advanceUntilIdle()
+
+        // 还是三条：用户 → 工具 → 回答，末尾不新增工具卡。
+        assertEquals(
+            listOf(ChatRole.USER, ChatRole.TOOL, ChatRole.ASSISTANT),
+            repository.messages.value.map { it.role },
+        )
+        assertEquals("构建完成", repository.messages.value.last().text)
+        testScope.cancel()
+    }
+
+    /**
+     * 真机问题：回答完成后末尾一直亮着「正在运行命令」。重连补发的旧 turn.end /
+     * turn.start 不能再去改界面的运行状态，只有连接快照与之后的实时事件算数。
+     */
+    @Test
+    fun `replayed turn end does not stop a session that is still running`() = runTest {
+        val transport = FakeTransport().apply {
+            fakeApi.sessions = listOf(SessionSummary(id = "s1", title = "T"))
+        }
+        val testScope = scope(StandardTestDispatcher(testScheduler))
+        val repository = GatewayRepository(transport, testScope)
+        repository.connect(endpoint)
+        advanceUntilIdle()
+
+        transport.emit(StreamUpdate.Ready(ReadyFrame(seq = 120)))
+        transport.emitEvent(
+            seq = 130,
+            kind = "session.status",
+            data = buildJsonObject {
+                put("sessionId", "s1")
+                put("running", true)
+            },
+        )
+        // 帧 seq 在 ready 边界之前：这是补发的「上一轮已结束」。
+        transport.emitEvent(
+            seq = 101,
+            kind = "turn.end",
+            data = buildJsonObject { put("sessionId", "s1") },
+        )
+        advanceUntilIdle()
+
+        assertTrue(repository.sessionRunning.value)
+        testScope.cancel()
+    }
 }

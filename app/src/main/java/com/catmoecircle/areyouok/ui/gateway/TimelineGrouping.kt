@@ -136,6 +136,11 @@ private fun appendTurn(
     if (pending.isNotEmpty()) segments += TurnSegment.Process(pending)
     if (segments.isEmpty()) return
 
+    // 一轮结束后的最后一条一定是回复：回复之后还漏进来的工作步骤（重连补发的旧
+    // 工具事件、迟到的结果）不能再单独画一张卡挂在回答下面（真机现象：「回答完成
+    // 后，对话末尾还多一张工具卡」），并回最终回复前面那段工作步骤里。
+    if (complete) foldTrailingProcess(segments)
+
     val finalReplyIndex = segments.indexOfLast { it is TurnSegment.Reply }
     val foldReplies = complete && !keepAllReplies
 
@@ -163,4 +168,25 @@ private fun appendTurn(
             }
         }
     }
+}
+
+/**
+ * 完成的一轮里，最终回复之后的工作步骤并回它前面那段分组。
+ *
+ * 只在整轮已经结束时做：运行中回复后面的工具调用是下一步的实时活动，必须留着。
+ * 最终回复前没有工作步骤时保持原样，避免把行挪到用户消息前面。
+ */
+private fun foldTrailingProcess(segments: MutableList<TurnSegment>) {
+    val lastReply = segments.indexOfLast { it is TurnSegment.Reply }
+    if (lastReply < 0 || lastReply == segments.lastIndex) return
+    val trailing = ArrayList<ChatMessage>()
+    for (index in lastReply + 1 until segments.size) {
+        val segment = segments[index]
+        if (segment is TurnSegment.Process) trailing += segment.items
+    }
+    if (trailing.isEmpty()) return
+    val target = (0 until lastReply).lastOrNull { segments[it] is TurnSegment.Process } ?: return
+    val process = segments[target] as TurnSegment.Process
+    segments[target] = TurnSegment.Process(process.items + trailing)
+    segments.subList(lastReply + 1, segments.size).clear()
 }

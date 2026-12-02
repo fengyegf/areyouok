@@ -136,13 +136,15 @@ internal fun summarizeWork(items: List<ChatMessage>): WorkSummary {
     var running: WorkActivity? = null
     var runningDetail = ""
 
-    for (item in items) {
+    for ((index, item) in items.withIndex()) {
         when (item.role) {
             ChatRole.TOOL -> {
                 val name = item.meta?.takeIf { it.isNotBlank() }
                 val activity = workActivityOf(name)
                 counts[activity] = (counts[activity] ?: 0) + 1
-                if (item.running) {
+                // 只有排在这一段末尾的那次调用才算「正在运行」：后面已经跟了别的行
+                // 时它早就结束了，补发/迟到的调用事件不该再把标题点亮成「正在运行命令」。
+                if (item.running && index == items.lastIndex) {
                     running = activity
                     runningDetail = liveToolDetail(name, item.arguments)
                 }

@@ -22,11 +22,50 @@ class MessageAssembler {
     private var localCounter = 0
     private var streamCounter = 0
 
+    /**
+     * 当前时间线窗口里最早一条消息的 seq（历史首页 / 往前翻页更新）。
+     *
+     * 比它更旧的事件属于已经翻过去的历史，不能塞进当前列表——否则会跑到第一条
+     * 对话上方（真机现象：重连后工具卡/旧消息出现在最前面）。
+     */
+    private var windowStartSeq: Long? = null
+
     fun snapshot(): List<ChatMessage> = items.toList()
 
     fun reset(messages: List<ChatMessage>) {
         items.clear()
         items.addAll(messages)
+        windowStartSeq = messages.mapNotNull { it.seq }.minOrNull()
+    }
+
+    /**
+     * 迟到的消息/工具事件该插到哪一行。
+     *
+     * 实时事件的 `seq` 递增，插到末尾（行为与旧实现一致）；断线重连、历史与实时
+     * 交错时，补发的旧事件可能比已经加载的消息还旧，必须插回它真正的位置：
+     * - 落在已加载窗口内：插到「第一条 seq 更大的消息」前面。直接 append 会让它跑到
+     *   时间线末尾（真机现象：回答已经结束，回答下面还挂着一张「执行了命令」的卡）；
+     * - 比窗口里最早的一条还旧：属于已经翻过去的历史，当前时间线里不应该再出现
+     *   （真机现象：重连后工具卡跑到第一条对话上方）。
+     *
+     * @return 插入下标；比窗口还旧时返回 -1（调用方丢弃这条事件）。
+     */
+    private fun insertionIndexFor(seq: Long?): Int {
+        if (seq == null) return items.size
+        val newest = items.asReversed().firstNotNullOfOrNull { it.seq }
+        if (newest == null || seq >= newest) return items.size
+        // 比已加载窗口还旧：当前时间线里不该出现（历史翻页会自己带回来）。
+        val windowStart = windowStartSeq
+        if (windowStart != null && seq < windowStart) return -1
+        var index = items.size
+        while (index > 0) {
+            val previous = items[index - 1].seq
+            // 没有 seq 的行（乐观气泡、思考派生行、本地系统提示）不参与比较，
+            // 新行插在它们前面。
+            if (previous != null && previous < seq) return index
+            index--
+        }
+        return 0
     }
 
     /**
@@ -50,6 +89,10 @@ class MessageAssembler {
         }
         if (fresh.isEmpty()) return 0
         items.addAll(0, fresh)
+        // 窗口起点跟着往前挪：更早的事件现在属于已加载范围，不能再被当成「窗口外」丢弃。
+        fresh.mapNotNull { it.seq }.minOrNull()?.let { freshStart ->
+            windowStartSeq = windowStartSeq?.let { minOf(it, freshStart) } ?: freshStart
+        }
         mergeToolBoundary(fresh.size)
         return fresh.size
     }
@@ -153,7 +196,7 @@ class MessageAssembler {
             if (text.isBlank() && images.isEmpty()) return false
         }
 
-        items += ChatMessage(
+        val row = ChatMessage(
             id = message.id ?: seq?.let { "seq-$it" } ?: "msg-${++localCounter}",
             role = role,
             text = text,
@@ -163,6 +206,14 @@ class MessageAssembler {
             images = images,
             files = files,
         )
+        return insert(row, seq)
+    }
+
+    /** 按 [seq] 插到正确位置；比当前窗口还旧的历史事件直接丢弃（见 [insertionIndexFor]）。 */
+    private fun insert(message: ChatMessage, seq: Long?): Boolean {
+        val index = insertionIndexFor(seq)
+        if (index < 0) return false
+        if (index == items.size) items += message else items.add(index, message)
         return true
     }
 
@@ -274,13 +325,17 @@ class MessageAssembler {
                 return false
             }
         }
+        // 补发的事件可能落在已加载窗口的中间（甚至更早），先算出它真正的位置。
+        val slot = insertionIndexFor(seq)
+        if (slot < 0) return false
         if (mergeWithPending) {
+            // 历史里已经合并好的「调用 + 结果」行保留的是**调用**的 seq，补发的结果
+            // 事件带的是**结果**的 seq，按 seq 对不上：不判断就会在末尾再挂一条同样的
+            // 结果行（真机现象：回答结束后时间线底部还多一张工具卡）。
+            if (isDuplicateToolResult(slot, seq, toolName, resultText)) return false
             // 历史记录里的 tool.call 没有 callId（只剩「工具名 + 空正文」），
-            // 实时结果到达时按顺序并回最近一条，不要新起一行。
-            val pending = items.indexOfLast { item ->
-                item.role == ChatRole.TOOL && item.callId == null &&
-                    item.meta != null && item.text.isBlank()
-            }
+            // 结果到达时并回**离它最近**的那条等待中的调用，不要并到更早的轮次里。
+            val pending = pendingCallBefore(slot)
             if (pending >= 0) {
                 val current = items[pending]
                 items[pending] = current.copy(
@@ -298,20 +353,74 @@ class MessageAssembler {
         val text = resultText?.takeIf { it.isNotBlank() }
             ?: toolName?.takeIf { it.isNotBlank() }
             ?: "工具调用"
-        items += ChatMessage(
-            id = callId ?: "tool-${++localCounter}",
-            role = ChatRole.TOOL,
-            text = text,
-            seq = seq,
-            meta = toolName,
-            callId = callId,
-            arguments = arguments,
-            running = running,
-            images = images,
-            toolPath = resultPath,
-            toolType = resultType,
+        return insert(
+            ChatMessage(
+                id = callId ?: "tool-${++localCounter}",
+                role = ChatRole.TOOL,
+                text = text,
+                seq = seq,
+                meta = toolName,
+                callId = callId,
+                arguments = arguments,
+                running = running,
+                images = images,
+                toolPath = resultPath,
+                toolType = resultType,
+            ),
+            seq,
         )
-        return true
+    }
+
+    /**
+     * 补发的结果事件是否已经并进了某条历史工具行。
+     *
+     * 结果一定紧跟在自己的调用后面，所以只看插入位置前面最近的那条带 seq 的行：
+     * 它是一次同名的、已经有输出的工具调用，就说明这一对已经合并过了。
+     */
+    private fun isDuplicateToolResult(
+        slot: Int,
+        seq: Long?,
+        toolName: String?,
+        resultText: String?,
+    ): Boolean {
+        if (seq == null) return false
+        if (toolName.isNullOrBlank() && resultText.isNullOrBlank()) return false
+        var index = if (slot in 0..items.size) slot else items.size
+        while (index > 0 && items[index - 1].seq == null) index--
+        if (index == 0) return false
+        val neighbour = items[index - 1]
+        val neighbourSeq = neighbour.seq ?: return false
+        if (neighbourSeq >= seq) return false
+        if (neighbour.role != ChatRole.TOOL || neighbour.text.isBlank()) return false
+        // 工具名对得上，或者输出一模一样：都说明这一对已经合并过了。
+        val sameName = !toolName.isNullOrBlank() && neighbour.meta == toolName
+        val sameOutput = !resultText.isNullOrBlank() && neighbour.text == resultText
+        return sameName || sameOutput
+    }
+
+    /**
+     * 插入位置之前最近的一条「等待结果」的历史工具行（工具名 + 空正文）。
+     *
+     * 只往回找到本轮的用户输入为止：上一轮的调用不可能等到这一轮的结果，
+     * 旧实现按全表 `indexOfLast` 查找，结果常常并到了很久以前的卡片上。
+     */
+    private fun pendingCallBefore(limit: Int): Int {
+        var index = minOf(limit, items.size) - 1
+        while (index >= 0) {
+            val item = items[index]
+            // 只以「用户输入 / 提问卡片」为界：系统灰字提示（重命名、后台任务完成）
+            // 夹在中间不影响同一条调用与它的结果配对。
+            if (item.role == ChatRole.USER || item.role == ChatRole.QUESTION) {
+                return -1
+            }
+            if (item.role == ChatRole.TOOL && item.callId == null &&
+                item.meta != null && item.text.isBlank()
+            ) {
+                return index
+            }
+            index--
+        }
+        return -1
     }
 
     /**
@@ -335,11 +444,22 @@ class MessageAssembler {
         return true
     }
 
-    /** turn 结束：所有流式消息（正文与思考链）落定。 */
+    /**
+     * turn 结束：所有流式消息（正文与思考链）落定，**工具行也一起落定**。
+     *
+     * 真机现象：一轮结束后时间线末尾还挂着一张「正在运行命令」的卡。工具结果事件
+     * 丢失（断线、打断、网关只补发了调用）时 `running` 会一直是 true，只有这里把它
+     * 清掉，标题才会回到「已执行了命令」。
+     */
     fun finishStreaming() {
         for (index in items.indices) {
             val item = items[index]
-            if (item.streaming) items[index] = item.copy(streaming = false)
+            if (item.streaming || (item.role == ChatRole.TOOL && item.running)) {
+                items[index] = item.copy(
+                    streaming = false,
+                    running = if (item.role == ChatRole.TOOL) false else item.running,
+                )
+            }
         }
     }
 
@@ -392,7 +512,7 @@ class MessageAssembler {
         ) {
             return false
         }
-        items += ChatMessage(
+        val row = ChatMessage(
             id = message.id ?: seq?.let { "seq-$it" } ?: "context-${++localCounter}",
             role = ChatRole.SYSTEM,
             text = message.text,
@@ -401,7 +521,7 @@ class MessageAssembler {
             meta = meta,
             stopReason = message.source?.stopReason,
         )
-        return true
+        return insert(row, seq)
     }
 
     /**

@@ -228,6 +228,41 @@ class TimelineGroupingTest {
     }
 
     @Test
+    fun `tools arriving after the final reply fold back instead of dangling below the answer`() {
+        val messages = listOf(
+            user(),
+            tool("t1"),
+            assistant("a1", "最终汇报"),
+            // 重连补发的旧工具行落在了回答后面。
+            tool("t2"),
+        )
+        val entries = buildTimelineEntries(messages, running = false)
+
+        // 回答后面不能再单独挂一张工具卡；两段工作步骤并回最终回复前面的分组。
+        assertEquals(3, entries.size)
+        val group = entries[1] as TimelineEntry.WorkGroup
+        assertEquals(listOf("t1", "t2"), group.items.map { it.id })
+        assertEquals("a1", (entries[2] as TimelineEntry.Single).message.id)
+    }
+
+    @Test
+    fun `tools after a streamed reply stay live while the turn is still running`() {
+        val messages = listOf(
+            user(),
+            tool("t1"),
+            assistant("a1", "最终汇报"),
+            tool("t2", running = true),
+        )
+        val entries = buildTimelineEntries(messages, running = true)
+
+        // 运行中回复后面的调用是下一步的实时活动，不能折叠进已经结束的分组。
+        assertEquals(4, entries.size)
+        assertEquals("a1", (entries[2] as TimelineEntry.Single).message.id)
+        assertTrue(entries[3] is TimelineEntry.WorkGroup)
+        assertEquals(false, (entries[3] as TimelineEntry.WorkGroup).closed)
+    }
+
+    @Test
     fun `multiple turns are grouped independently`() {
         val messages = listOf(
             user("u1"),

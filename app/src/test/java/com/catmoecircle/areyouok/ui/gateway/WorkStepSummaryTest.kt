@@ -161,4 +161,17 @@ class WorkStepSummaryTest {
         assertEquals("再确认渲染层", summary.runningDetail)
         assertTrue(summary.counts.isEmpty())
     }
+
+    @Test
+    fun `a running call followed by later steps is not reported as live anymore`() {
+        val summary = summarizeWork(
+            listOf(
+                // 补发/迟到的调用事件：running 还亮着，但它后面已经跑完了别的步骤。
+                tool("t1", "ops_bash", text = "", running = true),
+                tool("t2", "read", text = "done", running = false),
+            ),
+        )
+        assertNull(summary.running)
+        assertEquals("", summary.runningDetail)
+    }
 }

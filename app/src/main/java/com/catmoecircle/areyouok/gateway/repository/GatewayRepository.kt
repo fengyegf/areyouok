@@ -557,6 +557,20 @@ class GatewayRepository(
     }
 
     /**
+     * 明确的补发/重放事件（落在本次 `ready` 边界及之前）。
+     *
+     * 还没见过 `ready` 时不做判断（按实时处理），兼容没有握手帧的旧调用方。
+     * 补发的 `turn.start` / `turn.end` / `session.status` 是「过去的状态」，
+     * 不能再拿去改界面上的运行状态——否则重连后一轮早已结束的对话会被重新点亮
+     * （真机现象：回答完成后末尾一直显示「正在运行命令」）。
+     * 连接当下的权威运行状态来自 `ready.snapshot.sessions[].running`。
+     */
+    private fun isReplay(seq: Long?): Boolean {
+        val boundary = replayBoundary ?: return false
+        return seq != null && seq <= boundary
+    }
+
+    /**
      * 每次 `ready` 检查一次网关能力：没有 `turn.completed` 说明桌面端插件还是旧版，
      * 「每轮结束提醒」会静默失效 —— 明确提示一次，别让用户以为功能坏了。
      *
@@ -590,6 +604,7 @@ class GatewayRepository(
                 // 缺 `running` 的畸形帧直接忽略：旧实现按 false 兜底，会把任意一条
                 // 形状不对的 status 当成「跑完了」。
                 val running = data.bool("running") ?: return
+                if (isReplay(frame.seq)) return
                 updateSessionRunning(sessionId, running)
             }
 
@@ -637,6 +652,10 @@ class GatewayRepository(
 
             EventKind.MESSAGE_DELTA -> {
                 if (!isSelected(sessionId)) return
+                // 补发/重放的增量属于「已经落定」的消息：再按增量往时间线里灌，
+                // 会在末尾多出一段孤立的流式残句（真机现象：回答结束后下面又冒出内容）。
+                // 这些内容会由随后的完整 `message.assistant` 落定，直接丢弃即可。
+                if (isReplay(frame.seq)) return
                 val nested = data["message"] as? JsonObject
                 val text = data.string("text") ?: data.string("delta") ?: nested?.string("text")
                 if (text.isNullOrEmpty()) return
@@ -649,13 +668,19 @@ class GatewayRepository(
                 publishMessages()
             }
 
-            EventKind.TURN_START -> updateSessionRunning(sessionId, true)
+            // 补发的开启/结束只是「过去发生过」，不能拿来改当前运行状态：界面上那个
+            // 绿点与「正在运行…」标题都以连接时的快照 + 之后的实时事件为准。
+            EventKind.TURN_START -> if (!isReplay(frame.seq)) updateSessionRunning(sessionId, true)
 
             EventKind.TURN_END -> {
-                updateSessionRunning(sessionId, false)
-                if (isSelected(sessionId)) {
-                    assembler.finishStreaming()
-                    publishMessages()
+                // 补发的旧 turn.end 不能收尾正在跑的这一轮（会把它上面的工具行
+                // 误标成「已执行」），所以整段只在非补发时生效。
+                if (!isReplay(frame.seq)) {
+                    updateSessionRunning(sessionId, false)
+                    if (isSelected(sessionId)) {
+                        assembler.finishStreaming()
+                        publishMessages()
+                    }
                 }
             }
 
