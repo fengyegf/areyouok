@@ -262,7 +262,12 @@ export function createGateway(options) {
       await hub.load()
       await auth.load()
       if (disposed) return ports
-      const tls = config.httpsPort === 0 ? null : await ensureTlsMaterial(dir, logger)
+      // `certDomains` rides into the SAN so a DDNS name keeps verifying after
+      // the ISP renumbers the IPv6 underneath it; a stored certificate that no
+      // longer covers those names is re-issued inside `ensureTlsMaterial`.
+      const tls = config.httpsPort === 0
+        ? null
+        : await ensureTlsMaterial(dir, logger, { certDomains: config.certDomains })
       if (disposed) return ports
 
       /**

@@ -30,6 +30,7 @@ import { createServer as createHttpsServer } from 'node:https'
 import { extname, isAbsolute, resolve } from 'node:path'
 import {
   HttpError,
+  normalizeDomainList,
   normalizeOrigin,
   readJsonBody,
   uuid,
@@ -772,7 +773,7 @@ export class ApiServer {
      */
     this.upgradedSockets = new Set()
     /** Runtime-only config overrides written by the in-app panel. */
-    this.overrides = { lanRequirePairing: null, mdns: null }
+    this.overrides = { lanRequirePairing: null, mdns: null, certDomains: null }
     /** Optional mDNS advertiser injected by index.js for status reporting. */
     this.mdns = null
     /**
@@ -801,6 +802,7 @@ export class ApiServer {
     const config = { ...this.config }
     if (this.overrides.lanRequirePairing !== null) config.lanRequirePairing = this.overrides.lanRequirePairing
     if (this.overrides.mdns !== null) config.mdns = this.overrides.mdns
+    if (Array.isArray(this.overrides.certDomains)) config.certDomains = this.overrides.certDomains
     return config
   }
 
@@ -2111,6 +2113,8 @@ export class ApiServer {
       pairing: this.auth?.currentPairing?.() ?? null,
       certificate: this.#certificate(),
       embedCertificate: config.qrEmbedCertificate === true,
+      /** DNS names the served certificate carries (SAN), for the panel's list. */
+      certificateNames: Array.isArray(this.tls?.domains) ? this.tls.domains : [],
       config,
       publicUrls,
       lanUrls,
@@ -2248,8 +2252,10 @@ export class ApiServer {
     } else {
       if ('lanRequirePairing' in input) patch.lanRequirePairing = input.lanRequirePairing
       if ('mdns' in input) patch.mdns = input.mdns
+      if ('certDomains' in input) patch.certDomains = input.certDomains
     }
-    const unknown = Object.keys(patch).filter((key) => key !== 'lanRequirePairing' && key !== 'mdns')
+    const allowed = ['lanRequirePairing', 'mdns', 'certDomains']
+    const unknown = Object.keys(patch).filter((key) => !allowed.includes(key))
     if (unknown.length > 0) throw new HttpError(400, 'invalid_request', `unsupported config key: ${unknown[0]}`)
     if (Object.keys(patch).length === 0) throw new HttpError(400, 'invalid_request', 'nothing to patch')
     const applied = {}
@@ -2265,6 +2271,15 @@ export class ApiServer {
       this.overrides.mdns = value
       applied.mdns = value
       // The advertiser is owned by the plugin fiber; only a restart re-reads it.
+      restartRequired = true
+    }
+    if ('certDomains' in patch) {
+      const value = normalizeDomainList(patch.certDomains)
+      this.overrides.certDomains = value
+      applied.certDomains = value
+      // A certificate cannot gain a name without being re-issued, and the
+      // APK pins the fingerprint: the panel can only record the intent and
+      // tell the operator that the new material appears after a restart.
       restartRequired = true
     }
     this.logger.info?.(`panel config patched in memory: ${Object.keys(applied).join(',')}`)

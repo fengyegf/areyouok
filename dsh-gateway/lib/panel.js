@@ -334,6 +334,7 @@ export async function buildState({
   mode = '',
   certificate = '',
   embedCertificate = false,
+  certificateNames = [],
   publicUrls = [],
   lanUrls = [],
   mtls = null,
@@ -348,6 +349,8 @@ export async function buildState({
     version,
     fingerprint,
     fingerprintPretty,
+    /** DNS names inside the served certificate (SAN), rendered by the panel. */
+    certificateNames: Array.isArray(certificateNames) ? certificateNames : [],
     ports: { lan: Number(ports?.lan) || 0, public: Number(ports?.public) || 0 },
     mdns: { enabled: Boolean(mdns?.enabled), active: Boolean(mdns?.active) },
     dsh: { connected: Boolean(dsh?.connected), clientId: dsh?.clientId ?? null },
@@ -361,6 +364,7 @@ export async function buildState({
       mdns: Boolean(config.mdns),
       maxDevices: config.maxDevices ?? 4,
       publicUrl: typeof config.publicUrl === 'string' ? config.publicUrl : '',
+      certDomains: Array.isArray(config.certDomains) ? config.certDomains : [],
       qrEmbedCertificate: Boolean(config.qrEmbedCertificate),
     },
     // 公网 mTLS 摘要（契约 §5.2）：没有 PKI 时为 null，字段仍然显式存在。

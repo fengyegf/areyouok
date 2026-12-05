@@ -4,12 +4,22 @@
  * The APK pins the certificate SHA-256 fingerprint that is embedded in the
  * pairing QR code, so the certificate must stay stable across restarts: the
  * generated key/cert pair is persisted under `$DSH_HOME/dsh-gateway/tls/` and
- * only regenerated when the stored material is missing or broken.
+ * only regenerated when the stored material is missing, broken, or no longer
+ * covers the names the operator configured.
+ *
+ * A rotating address is the normal case for a public entry point: an IPv6
+ * delegated by the ISP changes on every lease, so the phone dials a DDNS name
+ * instead. `certDomains` puts those names into the SAN, which is what makes
+ * host-name verification (and therefore the API-level TLS check) succeed for
+ * a name whose A/AAAA record points at an address the interface list has
+ * never seen.
  *
  * Responsibilities:
  *   - create the data directory lazily,
- *   - gather subjectAltName entries for localhost, the host name and every
- *     non-internal interface address (IPv4 + IPv6),
+ *   - gather subjectAltName entries for localhost, the host name, every
+ *     configured `certDomains` name and every non-internal interface address
+ *     (IPv4 + IPv6),
+ *   - regenerate when the stored certificate no longer covers those names,
  *   - generate a self-signed certificate with `selfsigned`,
  *   - return `{ key, cert, fingerprint, created, certPath, keyPath }` where the
  *     fingerprint is the SHA-256 hex of the DER bytes (what the APK pins).
@@ -79,13 +89,21 @@ export function certificateBase64Url(pem) {
 
 /**
  * Collect subjectAltName descriptors for this machine.
+ *
+ * Configured names are added first: they are the ones the operator depends on
+ * when the address itself is not stable.
  * @param {string} [commonName]
+ * @param {string[]} [extraDomains] - names from `certDomains`, already normalized.
  * @returns {{ dns: string[], ips: string[] }}
  */
-export function localSubjectAltNames(commonName = hostname()) {
+export function localSubjectAltNames(commonName = hostname(), extraDomains = []) {
   const dns = new Set()
   const ips = new Set(['127.0.0.1', '::1'])
   const base = String(commonName || '').trim()
+  for (const domain of Array.isArray(extraDomains) ? extraDomains : []) {
+    const value = String(domain ?? '').trim().toLowerCase()
+    if (value !== '') dns.add(value)
+  }
   if (base !== '') {
     dns.add(base)
     dns.add('localhost')
@@ -117,8 +135,8 @@ export function localSubjectAltNames(commonName = hostname()) {
 }
 
 /** Build the `selfsigned` extension set, including SAN. */
-function buildExtensions(commonName) {
-  const { dns, ips } = localSubjectAltNames(commonName)
+function buildExtensions(commonName, extraDomains) {
+  const { dns, ips } = localSubjectAltNames(commonName, extraDomains)
   const altNames = []
   for (const value of dns) altNames.push({ type: 2, value })
   for (const value of ips) altNames.push({ type: 7, ip: value })
@@ -161,14 +179,15 @@ function readIfExists(file) {
  *
  * @param {string} dir - gateway data directory (`$DSH_HOME/dsh-gateway`).
  * @param {{info?:Function,warn?:Function,error?:Function,debug?:Function}} [logger]
- * @param {{commonName?:string, force?:boolean}} [options]
- * @returns {Promise<{key:string,cert:string,fingerprint:string,created:boolean,certPath:string,keyPath:string}|null>}
+ * @param {{commonName?:string, certDomains?:string[], force?:boolean}} [options]
+ * @returns {Promise<{key:string,cert:string,fingerprint:string,created:boolean,certPath:string,keyPath:string,domains:string[]}|null>}
  *   material package, or `null` when generation failed (HTTPS edge degrades).
  */
 export async function ensureTlsMaterial(dir, logger, options = {}) {
   const commonName = typeof options.commonName === 'string' && options.commonName.trim() !== ''
     ? options.commonName.trim()
     : hostname()
+  const domains = localDomainsOf(options.certDomains)
   const tlsDir = join(dir, 'tls')
   const certPath = join(tlsDir, 'cert.pem')
   const keyPath = join(tlsDir, 'key.pem')
@@ -179,11 +198,15 @@ export async function ensureTlsMaterial(dir, logger, options = {}) {
     const key = readIfExists(keyPath)
     if (cert !== null && key !== null && loadUsableMaterial(cert, key)) {
       const fingerprint = fingerprintOfPem(cert)
-      if (fingerprint !== null) {
-        return { key, cert, fingerprint, created: false, certPath, keyPath }
+      const stored = [...certificateDnsNames(cert)]
+      if (fingerprint !== null && coversDomains(stored, domains)) {
+        return { key, cert, fingerprint, created: false, certPath, keyPath, domains: stored }
       }
-    }
-    if (cert !== null || key !== null) {
+      // A stored certificate that does not name the configured DDNS host would
+      // fail every host-name check, and pinning it again is worse than a new
+      // certificate: regenerate instead of silently serving the stale one.
+      logger?.warn?.('stored TLS certificate does not cover the configured certDomains; regenerating')
+    } else if (cert !== null || key !== null) {
       logger?.warn?.('TLS material is incomplete or invalid; regenerating certificate')
     }
   }
@@ -196,7 +219,7 @@ export async function ensureTlsMaterial(dir, logger, options = {}) {
         days: CERT_DAYS,
         keySize: KEY_SIZE,
         algorithm: 'sha256',
-        extensions: buildExtensions(commonName),
+        extensions: buildExtensions(commonName, domains),
       },
     )
   } catch (error) {
@@ -224,15 +247,80 @@ export async function ensureTlsMaterial(dir, logger, options = {}) {
     return null
   }
 
-  logger?.info?.(`generated self-signed TLS certificate fp=${formatFingerprint(fingerprint)}`)
-  return { key, cert, fingerprint, created: true, certPath, keyPath }
+  // Report what the certificate actually carries, not just what was asked for
+  // (the SAN also holds localhost, the host name and every interface address).
+  const issued = certificateDnsNames(cert)
+  logger?.info?.(`generated self-signed TLS certificate fp=${formatFingerprint(fingerprint)}`
+    + (domains.length > 0 ? ` san=${domains.join(',')}` : ''))
+  return { key, cert, fingerprint, created: true, certPath, keyPath, domains: issued }
 }
 
+/**
+ * The configured extra names, normalized and de-duplicated.
+ *
+ * `resolveConfig` already normalizes them; this repeats the work because
+ * `ensureTlsMaterial` is also called from scripts and tests with raw options.
+ * @param {unknown} value
+ * @returns {string[]}
+ */
+export function localDomainsOf(value) {
+  const out = []
+  for (const item of Array.isArray(value) ? value : []) {
+    const name = String(item ?? '').trim().toLowerCase()
+    if (name !== '' && !out.includes(name)) out.push(name)
+  }
+  return out
+}
+
+/**
+ * DNS names carried by one PEM certificate.
+ *
+ * `subjectAltName` is the only place modern clients look, so it — not the
+ * subject CN — decides whether a DDNS name verifies.
+ * @param {string} pem
+ * @returns {string[]}
+ */
+export function certificateDnsNames(pem) {
+  let names = []
+  try {
+    const parsed = new X509Certificate(pem)
+    const san = typeof parsed.subjectAltName === 'string' ? parsed.subjectAltName : ''
+    names = san
+      .split(',')
+      .map((entry) => entry.trim())
+      .filter((entry) => entry.startsWith('DNS:'))
+      .map((entry) => entry.slice(4).trim().toLowerCase())
+  } catch {
+    return []
+  }
+  return [...new Set(names.filter((name) => name !== ''))]
+}
+
+/**
+ * Whether one certificate already names every configured domain.
+ *
+ * A wildcard entry covers its own subdomains, which is exactly how a client
+ * evaluates it, so `*.example.com` satisfies `home.example.com`. A configured
+ * wildcard is satisfied only by the identical wildcard entry: broadening it to
+ * every subdomain of a real certificate would silently accept a mismatch.
+ * @param {string[]} present - names from {@link certificateDnsNames}.
+ * @param {string[]} wanted - names from {@link localDomainsOf}.
+ * @returns {boolean}
+ */
+export function coversDomains(present, wanted) {
+  if (!Array.isArray(wanted) || wanted.length === 0) return true
+  const names = Array.isArray(present) ? present : []
+  return wanted.every((domain) => names.includes(domain)
+    || names.includes('*.' + domain.split('.').slice(1).join('.')))
+}
 export default {
   ensureTlsMaterial,
   fingerprintOfPem,
   formatFingerprint,
   certificateBase64Url,
   localSubjectAltNames,
+  certificateDnsNames,
+  coversDomains,
+  localDomainsOf,
   pemToDer,
 }

@@ -90,6 +90,7 @@ pnpm install
 | `lanRequirePairing` | false | 局域网是否也要求设备令牌 |
 | `clientCertDays` | 3650 | 签发的客户端证书有效期（天），1..3650 |
 | `publicUrl` | 空 | 手动指定公网基址（默认自动枚举全局 IPv6；代理 TUN / 保留段的虚拟地址不会被广播） |
+| `certDomains` | `[]` | 额外写进自签证书 SAN 的域名，如 `home.example.com`；支持左侧通配 `*.ddns.example.net`。用于「用第三方 DDNS 把变化的 IPv6 映射到域名」：手机用域名连接时会校验主机名，域名不在 SAN 里就会握手失败 |
 | `qrEmbedCertificate` | false | 公网配对二维码是否内嵌整张证书（默认只带 SHA-256 指纹，码更疏、更好扫） |
 | `maxDevices` | 4 | 同时在线设备上限 |
 | `approvalTtlMs` | 1800000 | 待审批在插件侧保留时长 |
@@ -105,6 +106,30 @@ pnpm install
 | `translateCacheMaxEntries` | 500 | 服务端翻译缓存条目上限（LRU 淘汰） |
 
 > `lanRequirePairing` 与 `mdns` 也可以在配置页里直接切换，但那只改内存里的运行时值（`mdns` 还需重启 DSH 才换广告器）；要长期生效仍请写进上面的 `config`。
+
+## 用 DDNS 域名访问（`certDomains`）
+
+公网边默认只把「本机名字 + 每张网卡的地址」写进自签证书的 SAN。运营商下发的 IPv6 会随租约变化，
+通常在路由器或 NAS 上挂一个第三方 DDNS，把域名指到当前 IPv6；手机于是拨 `https://home.example.com:7789`。
+此时**证书里必须有这个域名**，否则 OkHttp 的主机名校验会失败——即使指纹对得上。
+
+```yaml
+- id: dsh-gateway
+  name: dsh-gateway
+  config:
+    publicUrl: https://home.example.com:7789   # 面板/二维码里展示与下发的公网基址
+    certDomains:
+      - home.example.com                       # 证书 SAN 里要出现的名字
+      - "*.ddns.example.net"                   # 需要一批子域时用左侧通配
+```
+
+也可以写在配置页的「证书域名（DDNS）」输入框里（逗号或空格分隔）。要点：
+
+- 域名会**插到 SAN 最前面**，本机名字和所有网卡地址照旧保留，局域网直连不受影响。
+- 只接受主机名：`10.0.0.1` 这类 IP 会被拒绝（IP 本来就由网卡枚举进 SAN），非法项直接丢弃并在配置页提示，不会连带丢掉整份列表。
+- 通配只允许最左一段（`*.example.net`）；`*.com`、`*.local` 会被拒绝，避免一张证书覆盖整个 TLD 或整个链路。
+- **改动域名会重新签发证书**：启动时若发现已存证书的 SAN 覆盖不到配置里的域名，就丢弃并重签——旧证书对 DDNS 域名必然握手失败，继续沿用它只会更难排查。重签意味着**指纹变化**，已配对的手机会要求重新扫码。这与「只在损坏时重签」的旧行为一致：证书本身没有变坏，但它已经不满足配置了。
+- 只想让手机直连 IPv6 时**不需要**这一项：`publicUrl` 留空，网关会自动挑可拨通的全局地址并写进二维码。
 
 ## `/v1` 接口
 

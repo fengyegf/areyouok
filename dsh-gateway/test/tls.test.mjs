@@ -29,6 +29,8 @@ describe('tls.js', { skip: reason }, async () => {
     fingerprintOfPem,
     formatFingerprint,
     localSubjectAltNames,
+    certificateDnsNames,
+    coversDomains,
     pemToDer,
   } = tlsModule
 
@@ -144,5 +146,83 @@ describe('tls.js', { skip: reason }, async () => {
       server.closeAllConnections?.()
       await new Promise((resolve) => server.close(() => resolve()))
     }
+  })
+
+  it('puts configured DDNS names into the SAN', async () => {
+    const target = subDir()
+    const material = await ensureTlsMaterial(target, logger, {
+      certDomains: ['home.example.com', '*.ddns.example.net'],
+    })
+    assert.ok(material)
+    assert.equal(material.created, true)
+    const names = certificateDnsNames(material.cert)
+    assert.ok(names.includes('home.example.com'), 'exact DDNS name must be in the SAN')
+    assert.ok(names.includes('*.ddns.example.net'), 'wildcard must ride through verbatim')
+    // The machine's own names stay: a phone on the LAN must keep working.
+    assert.ok(names.includes('localhost'))
+    assert.deepEqual(material.domains, names)
+  })
+
+  it('reuses material that already covers the configured names', async () => {
+    const target = subDir()
+    const first = await ensureTlsMaterial(target, logger, { certDomains: ['home.example.com'] })
+    // A subset of a wildcard entry is already covered, so nothing is re-issued.
+    const second = await ensureTlsMaterial(target, logger, { certDomains: ['home.example.com'] })
+    assert.equal(second.created, false)
+    assert.equal(second.fingerprint, first.fingerprint)
+    const wild = await ensureTlsMaterial(target, logger, { certDomains: ['*.ddns.example.net'] })
+    assert.equal(wild.created, true)
+    const covered = await ensureTlsMaterial(target, logger, { certDomains: ['a.ddns.example.net'] })
+    assert.equal(covered.created, false, 'a wildcard entry covers its subdomains')
+  })
+
+  it('re-issues when a new domain is added', async () => {
+    const target = subDir()
+    const first = await ensureTlsMaterial(target, logger, { certDomains: ['home.example.com'] })
+    const second = await ensureTlsMaterial(target, logger, { certDomains: ['home.example.com', 'other.example.org'] })
+    assert.equal(second.created, true)
+    assert.notEqual(second.fingerprint, first.fingerprint)
+    assert.ok(certificateDnsNames(second.cert).includes('other.example.org'))
+  })
+
+  it('does not re-issue when no domains are configured', async () => {
+    const target = subDir()
+    const first = await ensureTlsMaterial(target, logger)
+    const second = await ensureTlsMaterial(target, logger, { certDomains: [] })
+    assert.equal(second.created, false)
+    assert.equal(second.fingerprint, first.fingerprint)
+  })
+
+
+  it('accepts both list and free-text config shapes', async () => {
+    // The panel sends a string, YAML sends a list; both must survive the
+    // schema and reach the certificate code as the same array.
+    const { Config, resolveConfig } = await import('../lib/config.js')
+    const fromList = resolveConfig(Config({ certDomains: ['home.example.com', '*.ddns.example.net'] }))
+    assert.deepEqual(fromList.certDomains, ['home.example.com', '*.ddns.example.net'])
+    const fromText = resolveConfig(Config({ certDomains: 'Home.Example.com, *.ddns.example.net' }))
+    assert.deepEqual(fromText.certDomains, ['home.example.com', '*.ddns.example.net'])
+    assert.deepEqual(resolveConfig(Config({})).certDomains, [])
+    // Junk is dropped, not fatal: one bad entry must not lose the good ones.
+    assert.deepEqual(resolveConfig(Config({ certDomains: '10.0.0.1, ok.example.org' })).certDomains, ['ok.example.org'])
+  })
+
+  it('matches wildcards the way a client does', () => {
+    assert.equal(coversDomains(['*.example.com'], ['a.example.com']), true)
+    assert.equal(coversDomains(['*.example.com'], ['example.com']), false)
+    assert.equal(coversDomains(['*.example.com'], ['*.example.com']), true)
+    assert.equal(coversDomains(['a.example.com'], ['*.example.com']), false)
+    assert.equal(coversDomains([], []), true)
+    assert.equal(coversDomains(['a.example.com'], ['b.example.com']), false)
+  })
+
+  it('normalizes the names a user types', async () => {
+    const { normalizeDomainList } = await import('../lib/util.js')
+    assert.deepEqual(normalizeDomainList(['Home.Example.com', 'home.example.com']), ['home.example.com'])
+    assert.deepEqual(normalizeDomainList('a.example.com, b.example.net'), ['a.example.com', 'b.example.net'])
+    assert.deepEqual(normalizeDomainList(['https://nas.example.org:7789/x']), ['nas.example.org'])
+    // IP literals belong in the IP SAN list; junk and TLD wildcards are refused.
+    assert.deepEqual(normalizeDomainList(['10.0.0.1', '*.com', 'bad_name!', '']), [])
+    assert.deepEqual(normalizeDomainList(undefined), [])
   })
 })

@@ -261,6 +261,33 @@ describe('in-app panel routes', { skip: reason }, () => {
     assert.equal(gateway.api.effectiveConfig().lanRequirePairing, false)
   })
 
+  it('PATCH config records certDomains and asks for a restart', async () => {
+    const added = await request(host.base, '/plugins/dsh-gateway/config', {
+      method: 'PATCH',
+      body: { key: 'certDomains', value: 'Home.Example.com, home.example.com, *.ddns.example.net' },
+    })
+    assert.equal(added.status, 200)
+    // Normalized, de-duplicated, and reported back so the box shows what stuck.
+    assert.deepEqual(added.json.applied.certDomains, ['home.example.com', '*.ddns.example.net'])
+    // A certificate cannot gain a name without being re-issued (and re-pinned).
+    assert.equal(added.json.restartRequired, true)
+    assert.deepEqual(gateway.api.effectiveConfig().certDomains, ['home.example.com', '*.ddns.example.net'])
+
+    // Junk is dropped rather than rejected: one bad entry must not lose the rest.
+    const cleaned = await request(host.base, '/plugins/dsh-gateway/config', {
+      method: 'PATCH',
+      body: { certDomains: ['10.0.0.1', 'bad_name!', 'ok.example.org'] },
+    })
+    assert.deepEqual(cleaned.json.applied.certDomains, ['ok.example.org'])
+
+    const snapshot = await request(host.base, '/plugins/dsh-gateway/state')
+    assert.deepEqual(snapshot.json.config.certDomains, ['ok.example.org'])
+    assert.ok(Array.isArray(snapshot.json.certificateNames))
+
+    await request(host.base, '/plugins/dsh-gateway/config', { method: 'PATCH', body: { certDomains: '' } })
+    assert.deepEqual(gateway.api.effectiveConfig().certDomains, [])
+  })
+
   it('DELETE devices revokes a paired token', async () => {
     const pairing = await request(host.base, '/plugins/dsh-gateway/pairing', { method: 'POST', body: {} })
     const paired = await fetch(`${gateway.api ? `http://127.0.0.1:${gateway.ports.lanPort}` : ''}/v1/pair`, {
