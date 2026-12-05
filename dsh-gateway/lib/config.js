@@ -11,6 +11,7 @@
 
 import z from '@deepseek-ai/schemastery'
 import { hostname } from 'node:os'
+import { normalizeDomainList } from './util.js'
 
 /** Defaults documented in docs/dsh-gateway-impl-plan.md §5. */
 export const DEFAULTS = Object.freeze({
@@ -20,6 +21,7 @@ export const DEFAULTS = Object.freeze({
   mdns: true,
   lanRequirePairing: false,
   publicUrl: '',
+  certDomains: [],
   qrEmbedCertificate: false,
   maxDevices: 4,
   approvalTtlMs: 1_800_000,
@@ -47,6 +49,11 @@ export const Config = z.object({
   mdns: z.boolean().default(DEFAULTS.mdns).description('是否广播 _dshgw._tcp'),
   lanRequirePairing: z.boolean().default(DEFAULTS.lanRequirePairing).description('局域网也要求设备令牌'),
   publicUrl: z.string().default(DEFAULTS.publicUrl).description('手动指定公网基址，如 https://[2408::1]:7789'),
+  // Union on purpose: the panel sends free text (a user types `a.com, b.com`),
+  // while YAML sends a list. Either shape lands, and `resolveConfig` normalizes
+  // it into the array the certificate code expects.
+  certDomains: z.union([z.array(z.string()), z.string()]).default(DEFAULTS.certDomains)
+    .description('额外写进证书 SAN 的域名（DDNS 用），如 home.example.com；支持左侧通配 *.example.com；改动后需重启 DSH 重新生成证书'),
   qrEmbedCertificate: z.boolean().default(DEFAULTS.qrEmbedCertificate)
     .description('公网配对二维码是否内嵌完整证书（默认只带指纹：码更疏、更好扫）'),
   maxDevices: z.natural().default(DEFAULTS.maxDevices).description('同时在线设备上限'),
@@ -89,6 +96,7 @@ export function resolveConfig(raw) {
     ? DEFAULTS.lanRequirePairing
     : Boolean(input.lanRequirePairing)
   config.publicUrl = typeof input.publicUrl === 'string' ? input.publicUrl.trim() : ''
+  config.certDomains = normalizeDomainList(input.certDomains)
   config.qrEmbedCertificate = input.qrEmbedCertificate === undefined
     ? DEFAULTS.qrEmbedCertificate
     : Boolean(input.qrEmbedCertificate)

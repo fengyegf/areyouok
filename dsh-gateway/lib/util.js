@@ -252,6 +252,64 @@ export function normalizeOrigin(origin) {
   return String(origin ?? '').trim().replace(/\/+$/, '')
 }
 
+/**
+ * Accept one host name as a certificate DNS name, or reject it.
+ *
+ * DDNS users point a name at an address that changes (typically an IPv6 the
+ * router renumbers on every lease), so the name - not the address - is what the
+ * phone dials and therefore what the certificate must be valid for.
+ *
+ * A wildcard is kept but only in the left-most label: browsers and OkHttp
+ * accept nothing else. `*.com` and `*.local` are refused because they would
+ * validate an entire TLD or every machine on the link.
+ * @param {unknown} value
+ * @returns {string} lower-cased host name, or '' when it is not one.
+ */
+export function normalizeCertDomain(value) {
+  let text = String(value ?? '').trim().toLowerCase()
+  if (text === '') return ''
+  // Tolerate a pasted URL or a host:port; the caller wants a bare name.
+  text = text.replace(/^[a-z][a-z0-9+.-]*:\/\//, '')
+  const slash = text.indexOf('/')
+  if (slash >= 0) text = text.slice(0, slash)
+  if (text.startsWith('[')) {
+    const close = text.indexOf(']')
+    text = close > 0 ? text.slice(1, close) : text.slice(1)
+  }
+  text = text.replace(/:\d+$/, '').replace(/\.$/, '')
+  if (text === '' || text.length > 253) return ''
+  const wildcard = text.startsWith('*.')
+  const labels = (wildcard ? text.slice(2) : text).split('.')
+  if (labels.length === 0) return ''
+  for (const label of labels) {
+    if (label.length === 0 || label.length > 63) return ''
+    // Host names only: an IP literal belongs in the IP SAN list instead.
+    if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(label)) return ''
+  }
+  if (/^\d+(\.\d+){3}$/.test(text)) return ''
+  if (wildcard && labels.length < 2) return ''
+  return wildcard ? '*.' + labels.join('.') : labels.join('.')
+}
+
+/**
+ * Normalize a configured list of extra certificate names.
+ *
+ * Accepts the shapes a user actually types: an array, a comma/space separated
+ * string, or nothing at all. Duplicates and junk are dropped, order preserved,
+ * so the panel reports back exactly what the certificate will carry.
+ * @param {unknown} value
+ * @returns {string[]}
+ */
+export function normalizeDomainList(value) {
+  const raw = Array.isArray(value) ? value : String(value ?? '').split(/[\s,;]+/)
+  const out = []
+  for (const part of raw) {
+    const domain = normalizeCertDomain(part)
+    if (domain !== '' && !out.includes(domain)) out.push(domain)
+  }
+  return out
+}
+
 /** Resolve after `ms` milliseconds. */
 export function sleep(ms) {
   return new Promise((resolve) => {

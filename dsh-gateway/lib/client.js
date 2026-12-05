@@ -90,6 +90,15 @@ window.__ModuleLoader__.load({
       'switches.lanRequirePairing': '局域网也要求配对令牌',
       'switches.mdns': '启用 mDNS 广播',
       'switches.restart': '该项需要重启 DSH 才会按新值生效。',
+      'domains.title': '证书域名（DDNS）',
+      'domains.hint': '把 IPv6 等地址用第三方 DDNS 映射到域名后，把该域名填在这里：证书的 SAN 会带上它，手机用域名连接也能通过主机名校验。',
+      'domains.placeholder': 'home.example.com, *.ddns.example.net',
+      'domains.save': '保存域名',
+      'domains.saving': '保存中…',
+      'domains.current': '当前证书域名',
+      'domains.none': '尚未写入额外域名（仅本机名字与网卡地址）',
+      'domains.restart': '域名列表已记录；重启 DSH 后会重新签发证书并更新指纹，已配对的手机会需要重新扫码。',
+      'domains.invalid': '已忽略非法项：{list}',
       'certificates.ca': 'CA 指纹',
       'certificates.copy': '复制',
       'certificates.copied': '已复制 CA 指纹',
@@ -187,6 +196,15 @@ window.__ModuleLoader__.load({
       'switches.lanRequirePairing': 'Require a device token on the LAN too',
       'switches.mdns': 'Advertise over mDNS',
       'switches.restart': 'This switch only takes effect after DSH restarts.',
+      'domains.title': 'Certificate domains (DDNS)',
+      'domains.hint': 'If a third-party DDNS points a name at this machine\'s (changing) IPv6, list that name here: it is added to the certificate SAN, so the phone still passes host-name verification when it dials the name.',
+      'domains.placeholder': 'home.example.com, *.ddns.example.net',
+      'domains.save': 'Save domains',
+      'domains.saving': 'Saving…',
+      'domains.current': 'Domains in the certificate',
+      'domains.none': 'No extra domains yet (local names and interface addresses only)',
+      'domains.restart': 'The list is recorded; after DSH restarts the certificate is re-issued with a new fingerprint, so paired phones have to scan again.',
+      'domains.invalid': 'Ignored invalid entries: {list}',
       'certificates.ca': 'CA fingerprint',
       'certificates.copy': 'Copy',
       'certificates.copied': 'CA fingerprint copied',
@@ -630,6 +648,11 @@ window.__ModuleLoader__.load({
       const [certPasswordAgain, setCertPasswordAgain] = React.useState('');
       const [certBusy, setCertBusy] = React.useState(false);
 
+      /* The DDNS name box. Kept as free text until saved: a name is only
+       * meaningful once it is in the certificate, and the input has to survive
+       * a failing save so nothing typed is lost. */
+      const [domainDraft, setDomainDraft] = React.useState(null);
+
       /* The snapshot also lives in a ref: `refresh` must keep one identity for
        * the polling effect, so it cannot close over `state`, and it still has
        * to know whether a snapshot is already on screen when a poll fails. */
@@ -766,6 +789,39 @@ window.__ModuleLoader__.load({
           await refresh(false);
         } catch (cause) {
           announce(t('error.revoke', { message: cause.message }));
+        } finally {
+          setBusy('');
+        }
+      };
+
+      /** Save the DDNS names; the certificate itself is re-issued on restart. */
+      const saveDomains = async () => {
+        const text = domainDraft === null ? '' : domainDraft;
+        setBusy('domains');
+        try {
+          const body = await call('/config', {
+            method: 'PATCH',
+            body: JSON.stringify({ key: 'certDomains', value: text }),
+          });
+          const applied = body.applied?.certDomains;
+          const saved = Array.isArray(applied) ? applied.join(', ') : '';
+          /* Only complain about entries that are genuinely gone. A pasted URL or
+           * an upper-case name comes back as a clean host name, so comparing the
+           * raw text would flag entries the server actually accepted. */
+          const typed = String(text).split(/[\s,;]+/).filter((part) => part.trim() !== '');
+          const kept = new Set(Array.isArray(applied) ? applied : []);
+          const bare = (part) => String(part).trim().toLowerCase()
+            .replace(/^[a-z][a-z0-9+.-]*:\/\//, '')
+            .replace(/[\/:].*$/, '');
+          const dropped = typed.filter((part) => !kept.has(bare(part)));
+          announce(dropped.length > 0
+            ? t('domains.invalid', { list: dropped.join(', ') })
+            : (body.restartRequired === true ? t('domains.restart') : t('toast.saved')));
+          setDomainDraft(saved);
+          await refresh(false);
+        } catch (cause) {
+          announce(t('error.config', { message: cause.message }));
+          await refresh(false);
         } finally {
           setBusy('');
         }
@@ -936,6 +992,9 @@ window.__ModuleLoader__.load({
           [t('pairing.fingerprint'), state.fingerprintPretty === '' || state.fingerprintPretty === undefined
             ? '—'
             : h('span', { className: CLS + '-mono' }, state.fingerprintPretty)],
+          ...(Array.isArray(state.certificateNames) && state.certificateNames.length > 0
+            ? [[t('domains.current'), h('span', { className: CLS + '-mono' }, state.certificateNames.join(', '))]]
+            : []),
           [t('pairing.cert'), pairing.mode !== 'public'
             ? t('pairing.certNone')
             : (pairing.certificate === null || pairing.certificate === undefined
@@ -1046,6 +1105,32 @@ window.__ModuleLoader__.load({
             h('span', { className: CLS + '-switchText' },
               h('span', null, t('switches.mdns')),
               h('span', { className: CLS + '-hint' }, 'mdns · ' + t('switches.restart')))),
+          h('div', { className: CLS + '-field' },
+            h('span', { className: CLS + '-label' }, t('domains.title')),
+            h('p', { className: CLS + '-hint' }, t('domains.hint')),
+            h('input', {
+              className: CLS + '-input',
+              type: 'text',
+              value: domainDraft === null
+                ? (Array.isArray(config.certDomains) ? config.certDomains.join(', ') : '')
+                : domainDraft,
+              placeholder: t('domains.placeholder'),
+              disabled: busy === 'domains',
+              onChange: (event) => setDomainDraft(event.target.value),
+            }),
+            h('div', { className: CLS + '-rowLine' },
+              h('button', {
+                type: 'button',
+                className: CLS + '-button',
+                disabled: busy === 'domains',
+                onClick: () => void saveDomains(),
+              }, busy === 'domains' ? t('domains.saving') : t('domains.save')),
+              h('span', { className: CLS + '-hint' }, t('domains.restart'))),
+            h('p', { className: CLS + '-hint' },
+              t('domains.current') + ': '
+              + (Array.isArray(state.certificateNames) && state.certificateNames.length > 0
+                ? state.certificateNames.join(', ')
+                : t('domains.none')))),
           h('p', { className: CLS + '-warn' }, t('footnote')));
 
         /* The .p12 export dialog. A real modal: it covers the page, closes on
