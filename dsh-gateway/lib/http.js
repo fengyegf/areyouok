@@ -27,7 +27,7 @@
 
 import { createServer as createHttpServer } from 'node:http'
 import { createServer as createHttpsServer } from 'node:https'
-import { extname, isAbsolute, resolve } from 'node:path'
+import { extname, isAbsolute, join, resolve } from 'node:path'
 import {
   HttpError,
   normalizeDomainList,
@@ -52,7 +52,13 @@ import {
   normalizeProvider,
   normalizeTarget,
 } from './translate.js'
-import { certificateBase64Url, formatFingerprint } from './tls.js'
+import {
+  certificateBase64Url,
+  ensureTlsMaterial,
+  formatFingerprint,
+  readDomainsFile,
+  writeDomainsFile,
+} from './tls.js'
 
 /** DSH version this plugin was verified against. */
 export const DSH_VERSION = '0.2.2-rc.1'
@@ -751,6 +757,14 @@ export class ApiServer {
     /** 公网边的客户端 PKI（mTLS）；创建失败时 index.js 传 null → 公网边不启动。 */
     this.pki = pki ?? null
     this.dir = typeof dir === 'string' ? dir : ''
+    /**
+     * Where the panel's certificate names are stored, or `null` without a dir.
+     *
+     * The profile's `cordis.patch.yml` belongs to the DSH loader, so a name
+     * saved in the panel has nowhere to live except the gateway's own data
+     * directory. Persisting there is what makes it outlive a restart.
+     */
+    this.domainsFile = this.dir === '' ? null : join(this.dir, 'cert-domains.json')
     this.onUpgrade = typeof onUpgrade === 'function' ? onUpgrade : null
 
     /** @type {import('node:http').Server|null} */
@@ -774,6 +788,14 @@ export class ApiServer {
     this.upgradedSockets = new Set()
     /** Runtime-only config overrides written by the in-app panel. */
     this.overrides = { lanRequirePairing: null, mdns: null, certDomains: null }
+    // Names saved by a previous run sit under this run's config, so a restart
+    // re-issues the certificate instead of forgetting what was typed.
+    try {
+      const saved = this.domainsFile === null ? [] : readDomainsFile(this.domainsFile)
+      if (saved.length > 0) this.overrides.certDomains = saved
+    } catch {
+      // A corrupt file must never stop the gateway from booting.
+    }
     /** Optional mDNS advertiser injected by index.js for status reporting. */
     this.mdns = null
     /**
@@ -828,22 +850,7 @@ export class ApiServer {
       this.lanPort = address?.port ?? httpPort
     }
 
-    const httpsPort = Number(this.config.httpsPort) || 0
-    if (httpsPort > 0) {
-      if (this.tls === null || this.pki === null) {
-        this.logger.warn?.('HTTPS port configured but the TLS material or client PKI is unavailable; public listener disabled')
-      } else {
-        const server = createHttpsServer(
-          { key: this.tls.key, cert: this.tls.cert, ...this.pki.tlsOptions() },
-          (req, res) => this.#handle(req, res, { secure: true }),
-        )
-        this.#attachRevocation(server)
-        this.#attachUpgrade(server)
-        const address = await this.#bind(server, httpsPort)
-        this.publicServer = server
-        this.publicPort = address?.port ?? httpsPort
-      }
-    }
+    await this.#openPublic()
 
     return { lanPort: this.lanPort, publicPort: this.publicPort }
   }
@@ -886,6 +893,62 @@ export class ApiServer {
     await Promise.all([closeOne(this.lanServer), closeOne(this.publicServer)])
     this.lanServer = null
     this.publicServer = null
+  }
+
+  /**
+   * Open (or re-open) the public HTTPS listener from `this.tls`.
+   *
+   * Extracted from {@link start} so a certificate change can rebuild just this
+   * listener: the material is immutable once a TLS server is listening, so the
+   * old one has to go before the new names can be served. Disabled ports and a
+   * missing TLS/PKI pair simply leave the listener closed.
+   * @returns {Promise<void>}
+   */
+  async #openPublic() {
+    const httpsPort = Number(this.config.httpsPort) || 0
+    if (httpsPort <= 0) return
+    if (this.tls === null || this.pki === null) {
+      this.logger.warn?.('HTTPS port configured but the TLS material or client PKI is unavailable; public listener disabled')
+      return
+    }
+    const server = createHttpsServer(
+      { key: this.tls.key, cert: this.tls.cert, ...this.pki.tlsOptions() },
+      (req, res) => this.#handle(req, res, { secure: true }),
+    )
+    this.#attachRevocation(server)
+    this.#attachUpgrade(server)
+    const address = await this.#bind(server, httpsPort)
+    this.publicServer = server
+    this.publicPort = address?.port ?? httpsPort
+  }
+
+  /** Close only the public listener, leaving the LAN edge serving. */
+  async #closePublic() {
+    const server = this.publicServer
+    if (server === null) return
+    this.publicServer = null
+    this.publicPort = 0
+    await new Promise((resolve) => {
+      try {
+        server.closeAllConnections?.()
+        server.closeIdleConnections?.()
+      } catch {
+        // ignore
+      }
+      try {
+        server.close(() => resolve())
+      } catch {
+        resolve()
+      }
+      for (const socket of this.upgradedSockets) {
+        try {
+          socket.destroy()
+        } catch {
+          // ignore
+        }
+      }
+      this.upgradedSockets.clear()
+    })
   }
 
   // ------------------------------------------------------------------ routing
@@ -1194,11 +1257,28 @@ export class ApiServer {
     }
   }
 
-  /** Advertised public base URLs (config override first; public addresses only). */
+  /**
+   * Advertised public base URLs.
+   *
+   * Order matters: an explicit `publicUrl` wins, then the names from
+   * `certDomains`, then the enumerated addresses. A DDNS name belongs ahead of
+   * the IPs because it is the one URL that keeps working after the ISP
+   * renumbers the IPv6 underneath it — advertising the address instead would
+   * hand the phone a URL that expires with the lease.
+   * @returns {string[]}
+   */
   #publicUrls() {
     const urls = []
     const configured = normalizeOrigin(this.config.publicUrl ?? '')
     if (configured !== '') urls.push(configured)
+    if (this.publicPort > 0) {
+      // A wildcard is a coverage statement about DNS, not a dialable host.
+      for (const name of Array.isArray(this.effectiveConfig().certDomains) ? this.effectiveConfig().certDomains : []) {
+        if (name.startsWith('*.')) continue
+        const url = `https://${name}:${this.publicPort}`
+        if (!urls.includes(url)) urls.push(url)
+      }
+    }
     if (this.publicPort > 0) {
       const addresses = preferStable(enumerateAddresses().public, this.advertisedPublic)
       this.advertisedPublic = addresses
@@ -2236,15 +2316,17 @@ export class ApiServer {
   }
 
   /**
-   * Apply an in-memory config change from the panel.
+   * Apply a config change made in the panel.
    *
-   * Both switches are runtime overrides: they survive until the plugin fiber is
-   * disposed, and the panel reports that a DSH restart is needed to make them
-   * the persisted configuration.
+   * `lanRequirePairing` and `mdns` stay runtime overrides (only the loader can
+   * rewrite the profile). `certDomains` is different: the names are written to
+   * the gateway's data directory and the certificate is re-issued on the spot,
+   * so the operator gets a working certificate instead of a promise about the
+   * next restart.
    * @param {Record<string, unknown>} body - `{key,value}` or a partial config object.
-   * @returns {{applied:Record<string, boolean>, restartRequired: boolean}}
+   * @returns {Promise<{applied:Record<string, unknown>, restartRequired:boolean, certificate?:object}>}
    */
-  panelConfigPatch(body) {
+  async panelConfigPatch(body) {
     const input = body !== null && typeof body === 'object' ? body : {}
     const patch = {}
     if (typeof input.key === 'string' && 'value' in input) {
@@ -2273,17 +2355,63 @@ export class ApiServer {
       // The advertiser is owned by the plugin fiber; only a restart re-reads it.
       restartRequired = true
     }
+    let certificate
     if ('certDomains' in patch) {
       const value = normalizeDomainList(patch.certDomains)
       this.overrides.certDomains = value
       applied.certDomains = value
-      // A certificate cannot gain a name without being re-issued, and the
-      // APK pins the fingerprint: the panel can only record the intent and
-      // tell the operator that the new material appears after a restart.
-      restartRequired = true
+      // Durable first: a certificate nobody can reproduce after a restart
+      // would strand the phone on a fingerprint that is never issued again.
+      if (this.domainsFile !== null) {
+        try {
+          writeDomainsFile(this.domainsFile, value)
+        } catch (error) {
+          this.logger.warn?.(`certDomains could not be persisted: ${error?.message ?? error}`)
+        }
+      }
+      certificate = await this.#reissueCertificate(value)
     }
-    this.logger.info?.(`panel config patched in memory: ${Object.keys(applied).join(',')}`)
-    return { applied, restartRequired }
+    this.logger.info?.(`panel config patched: ${Object.keys(applied).join(',')}`)
+    return { applied, restartRequired, certificate }
+  }
+
+  /**
+   * Re-issue the public certificate for `domains` and serve it immediately.
+   *
+   * A TLS server cannot swap its material in place, so a changed fingerprint
+   * means the public listener is closed and rebuilt. Returns `null` when there
+   * is no HTTPS edge, or when generation failed — the old listener is left
+   * serving in that case rather than being torn down for nothing.
+   * @param {string[]} domains
+   * @returns {Promise<{fingerprint:string, domains:string[], restarted:boolean}|null>}
+   */
+  async #reissueCertificate(domains) {
+    if (this.dir === '' || (Number(this.config.httpsPort) || 0) === 0) return null
+    let material = null
+    try {
+      material = await ensureTlsMaterial(this.dir, this.logger, { certDomains: domains })
+    } catch (error) {
+      this.logger.warn?.(`certificate re-issue failed: ${error?.message ?? error}`)
+      return null
+    }
+    if (material === null) return null
+    const changed = this.tls === null || material.fingerprint !== this.tls.fingerprint
+    this.tls = material
+    let restarted = false
+    if (changed && this.started && !this.closed && this.publicServer !== null) {
+      try {
+        await this.#closePublic()
+        await this.#openPublic()
+        restarted = true
+      } catch (error) {
+        this.logger.error?.(`public listener could not adopt the new certificate: ${error?.message ?? error}`)
+      }
+    }
+    return {
+      fingerprint: material.fingerprint,
+      domains: Array.isArray(material.domains) ? material.domains : [],
+      restarted,
+    }
   }
 }
 

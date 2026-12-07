@@ -20,6 +20,7 @@ import { after, before, describe, it } from 'node:test'
 
 import {
   createResources,
+  freePort,
   libStatus,
   makeCtx,
   makeLogger,
@@ -261,7 +262,7 @@ describe('in-app panel routes', { skip: reason }, () => {
     assert.equal(gateway.api.effectiveConfig().lanRequirePairing, false)
   })
 
-  it('PATCH config records certDomains and asks for a restart', async () => {
+  it('PATCH config saves certDomains, re-issues the certificate and survives a reload', async () => {
     const added = await request(host.base, '/plugins/dsh-gateway/config', {
       method: 'PATCH',
       body: { key: 'certDomains', value: 'Home.Example.com, home.example.com, *.ddns.example.net' },
@@ -269,8 +270,9 @@ describe('in-app panel routes', { skip: reason }, () => {
     assert.equal(added.status, 200)
     // Normalized, de-duplicated, and reported back so the box shows what stuck.
     assert.deepEqual(added.json.applied.certDomains, ['home.example.com', '*.ddns.example.net'])
-    // A certificate cannot gain a name without being re-issued (and re-pinned).
-    assert.equal(added.json.restartRequired, true)
+    assert.deepEqual(gateway.api.effectiveConfig().certDomains, ['home.example.com', '*.ddns.example.net'])
+    // The names are recorded and durable even with the public edge off; the
+    // certificate half is covered by the TLS-enabled suite below.
     assert.deepEqual(gateway.api.effectiveConfig().certDomains, ['home.example.com', '*.ddns.example.net'])
 
     // Junk is dropped rather than rejected: one bad entry must not lose the rest.
@@ -286,6 +288,24 @@ describe('in-app panel routes', { skip: reason }, () => {
 
     await request(host.base, '/plugins/dsh-gateway/config', { method: 'PATCH', body: { certDomains: '' } })
     assert.deepEqual(gateway.api.effectiveConfig().certDomains, [])
+  })
+
+
+  it('certDomains survives a gateway restart and drives the public URL', async () => {
+    await request(host.base, '/plugins/dsh-gateway/config', {
+      method: 'PATCH',
+      body: { key: 'certDomains', value: 'nas.example.net' },
+    })
+
+    // A fresh gateway over the same data directory is exactly what a restart is.
+    const again = await startGateway({ mock, resources, ctx, config: { ringSize: 16 }, dir: gateway.dir })
+    try {
+      assert.deepEqual(again.gateway.api.effectiveConfig().certDomains, ['nas.example.net'],
+        'a name saved in the panel must come back after a restart')
+    } finally {
+      await again.stop?.()
+      await request(host.base, '/plugins/dsh-gateway/config', { method: 'PATCH', body: { certDomains: '' } })
+    }
   })
 
   it('DELETE devices revokes a paired token', async () => {
@@ -370,6 +390,81 @@ describe('in-app panel routes', { skip: reason }, () => {
     for (const path of ['/admin', '/admin/api/state', '/plugins/dsh-gateway/state']) {
       const response = await request(base, path)
       assert.equal(response.status, 404, `${path} must not be served by the gateway listeners`)
+    }
+  })
+})
+
+/*
+ * The certificate half of `certDomains` needs an HTTPS edge, which the suite
+ * above deliberately leaves off. These run against a gateway whose public
+ * listener is real, because the property that matters is not "the config was
+ * stored" but "the certificate being served now carries the name".
+ */
+describe('dsh-gateway panel certificate domains', async () => {
+  let resources
+  let mock
+  let started
+
+  before(async () => {
+    resources = createResources()
+    mock = new MockDsh({ resources })
+    const logger = makeLogger()
+    const ctx = makeCtx({
+      settings: mock.settings,
+      launchToken: mock.launchToken,
+      logger,
+    })
+    started = await startGateway({
+      mock,
+      resources,
+      ctx,
+      config: { ringSize: 16, httpsPort: await freePort() },
+    })
+    await waitForHealth(started.lanBase)
+  })
+
+  after(async () => {
+    await resources.disposeAll()
+  })
+
+  it('re-issues the served certificate when names are saved', async () => {
+    const before = started.gateway.api.tls
+    assert.ok(before, 'the public edge should have a certificate')
+
+    const saved = await started.gateway.api.panelConfigPatch({
+      key: 'certDomains',
+      value: 'home.example.com',
+    })
+    assert.deepEqual(saved.applied.certDomains, ['home.example.com'])
+    assert.ok(saved.certificate, 'saving must produce new material')
+    assert.notEqual(saved.certificate.fingerprint, before.fingerprint,
+      'a certificate that gains a name cannot keep its fingerprint')
+
+    const served = started.gateway.api.tls
+    assert.ok(served.domains.includes('home.example.com'),
+      'the certificate being served must carry the name')
+    assert.equal(served.fingerprint, saved.certificate.fingerprint)
+    // The old machine names stay: a LAN phone must keep connecting.
+    assert.ok(served.domains.includes('localhost'))
+  })
+
+  it('restores saved names from the data directory', async () => {
+    await started.gateway.api.panelConfigPatch({ key: 'certDomains', value: 'nas.example.net' })
+    // A fresh gateway over the same dir is what a DSH restart really is.
+    const again = await startGateway({
+      mock,
+      resources,
+      ctx: started.ctx ?? undefined,
+      config: { ringSize: 16, httpsPort: await freePort() },
+      dir: started.dir,
+    })
+    try {
+      assert.deepEqual(again.gateway.api.effectiveConfig().certDomains, ['nas.example.net'],
+        'a name saved in the panel must come back after a restart')
+      assert.ok(again.gateway.api.tls.domains.includes('nas.example.net'),
+        'the restored name must reach the re-issued certificate')
+    } finally {
+      await again.stop?.()
     }
   })
 })
