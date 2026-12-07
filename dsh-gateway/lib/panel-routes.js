@@ -306,7 +306,7 @@ export function mountPanel({ ctx, api, logger }) {
   route(`${PANEL_PREFIX}/config`, {
     PATCH: async (gateway, req, res) => {
       const body = await readJsonBody(req, PANEL_BODY_LIMIT)
-      ok(res, gateway.panelConfigPatch(body))
+      ok(res, await gateway.panelConfigPatch(body))
     },
   })
 

@@ -97,7 +97,9 @@ window.__ModuleLoader__.load({
       'domains.saving': '保存中…',
       'domains.current': '当前证书域名',
       'domains.none': '尚未写入额外域名（仅本机名字与网卡地址）',
-      'domains.restart': '域名列表已记录；重启 DSH 后会重新签发证书并更新指纹，已配对的手机会需要重新扫码。',
+      'domains.restart': '保存后会立即重新签发证书并热重载公网边；证书指纹会变，已配对的手机需要重新扫码。',
+      'domains.saved': '证书已重新签发并生效（指纹 {fp}…），请重新扫码配对。',
+      'domains.savedNoEdge': '域名已保存；公网 HTTPS 边未启用，证书将在启用后签发。',
       'domains.invalid': '已忽略非法项：{list}',
       'certificates.ca': 'CA 指纹',
       'certificates.copy': '复制',
@@ -203,7 +205,9 @@ window.__ModuleLoader__.load({
       'domains.saving': 'Saving…',
       'domains.current': 'Domains in the certificate',
       'domains.none': 'No extra domains yet (local names and interface addresses only)',
-      'domains.restart': 'The list is recorded; after DSH restarts the certificate is re-issued with a new fingerprint, so paired phones have to scan again.',
+      'domains.restart': 'Saving re-issues the certificate and reloads the public edge right away; the fingerprint changes, so paired phones have to scan again.',
+      'domains.saved': 'Certificate re-issued and live (fingerprint {fp}…). Paired phones need to scan again.',
+      'domains.savedNoEdge': 'Domains saved; the public HTTPS edge is off, so the certificate is issued once it is enabled.',
       'domains.invalid': 'Ignored invalid entries: {list}',
       'certificates.ca': 'CA fingerprint',
       'certificates.copy': 'Copy',
@@ -805,6 +809,7 @@ window.__ModuleLoader__.load({
           });
           const applied = body.applied?.certDomains;
           const saved = Array.isArray(applied) ? applied.join(', ') : '';
+          const certificate = body.certificate ?? null;
           /* Only complain about entries that are genuinely gone. A pasted URL or
            * an upper-case name comes back as a clean host name, so comparing the
            * raw text would flag entries the server actually accepted. */
@@ -816,7 +821,9 @@ window.__ModuleLoader__.load({
           const dropped = typed.filter((part) => !kept.has(bare(part)));
           announce(dropped.length > 0
             ? t('domains.invalid', { list: dropped.join(', ') })
-            : (body.restartRequired === true ? t('domains.restart') : t('toast.saved')));
+            : (certificate === null
+              ? t('domains.savedNoEdge')
+              : t('domains.saved', { fp: (certificate.fingerprint ?? '').slice(0, 16) })));
           setDomainDraft(saved);
           await refresh(false);
         } catch (cause) {

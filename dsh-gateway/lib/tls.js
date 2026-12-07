@@ -37,7 +37,7 @@ import { networkInterfaces, hostname } from 'node:os'
 import { join } from 'node:path'
 import { createSecureContext } from 'node:tls'
 import selfsigned from 'selfsigned'
-import { ensureDir, fileExists, writeFileAtomic } from './util.js'
+import { ensureDir, fileExists, normalizeDomainList, readJsonFile, writeFileAtomic } from './util.js'
 
 /** Certificate lifetime: long-lived on purpose (rotation invalidates every paired device). */
 const CERT_DAYS = 3650
@@ -273,6 +273,36 @@ export function localDomainsOf(value) {
 }
 
 /**
+ * Read the operator's extra names from one small JSON file, or `[]`.
+ *
+ * This is the durable half of `certDomains`: the panel cannot write the
+ * profile's `cordis.patch.yml` (that file belongs to the DSH loader), so it
+ * records the names in the gateway's own data directory instead. The file is
+ * read on every boot and merged into the effective config, which is what makes
+ * a saved name survive a restart at all.
+ * @param {string} file
+ * @returns {string[]}
+ */
+export function readDomainsFile(file) {
+  const raw = readJsonFile(file)
+  if (raw === null || typeof raw !== 'object') return []
+  return normalizeDomainList(raw.certDomains)
+}
+
+/**
+ * Persist the operator's extra names next to the certificate.
+ *
+ * Written atomically (temp + rename) so a crash mid-write cannot leave a
+ * half-parsed file behind that would silently drop the operator's names.
+ * @param {string} file
+ * @param {string[]} domains
+ */
+export function writeDomainsFile(file, domains) {
+  const value = normalizeDomainList(domains)
+  writeFileAtomic(file, JSON.stringify({ certDomains: value }, null, 2), 0o644)
+}
+
+/**
  * DNS names carried by one PEM certificate.
  *
  * `subjectAltName` is the only place modern clients look, so it — not the
@@ -320,6 +350,8 @@ export default {
   certificateBase64Url,
   localSubjectAltNames,
   certificateDnsNames,
+  readDomainsFile,
+  writeDomainsFile,
   coversDomains,
   localDomainsOf,
   pemToDer,
