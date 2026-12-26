@@ -33,7 +33,7 @@ import {
   generateKeyPairSync,
   randomBytes,
 } from 'node:crypto'
-import { copyFileSync, readFileSync } from 'node:fs'
+import { copyFileSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { createSecureContext } from 'node:tls'
 import forge from 'node-forge'
@@ -184,7 +184,7 @@ function certificateFingerprint(cert) {
  * 公开方法名固定（契约 §4.1），其它模块与测试按此调用：
  * `load`、`tlsOptions`、`caCertificate`、`caFingerprint`、`issueFromCsr`、
  * `issueForExport`、`exportPkcs12`、`list`、`revoke`、`revokeByDevice`、
- * `isRevokedSerial`、`peerOf`、`close`。
+ * `purgeRevoked`、`isRevokedSerial`、`peerOf`、`close`。
  */
 export class ClientPki {
   /**
@@ -215,6 +215,13 @@ export class ClientPki {
     this.certs = []
     /** O(1) 撤销判定。 */
     this.revokedSerials = new Set()
+    /**
+     * 已从面板列表清理、但仍必须永久拒绝的序列号。
+     *
+     * 清理撤销记录不能把旧证书“复活”：证书 PEM 可以从注册表删除，私钥文件
+     * 也可以删掉，但序列号必须继续留在撤销集合里并随注册表持久化。
+     */
+    this.revokedTombstones = new Set()
     /** 串行化落盘的 promise 链。 */
     this.writeChain = Promise.resolve()
     /** 串行化签发/撤销的事件队列（同一时刻只允许一个签发流程改注册表）。 */
@@ -419,6 +426,35 @@ export class ClientPki {
   }
 
   /**
+   * 删除所有已撤销证书的列表记录与私钥文件，同时保留撤销墓碑。
+   *
+   * 已清理的序列号继续由 {@link isRevokedSerial} 判为已撤销，所以旧设备即便
+   * 还留着原来的证书和私钥也无法重新连上公网边。未撤销（含有效）的证书不受
+   * 影响。
+   * @returns {Promise<number>} 清理的证书条数。
+   */
+  async purgeRevoked() {
+    return this.#enqueue(async () => {
+      const removed = this.certs.filter((entry) => entry.revokedAt !== null)
+      if (removed.length === 0) return 0
+      for (const entry of removed) {
+        this.revokedTombstones.add(entry.serial)
+        try {
+          rmSync(this.#keyPathOf(entry.serial), { force: true })
+        } catch (error) {
+          this.logger.warn?.('could not remove stale client key ' + entry.serial + ': ' + (error?.message ?? error))
+        }
+      }
+      const taken = new Set(removed.map((entry) => entry.serial))
+      this.certs = this.certs.filter((entry) => !taken.has(entry.serial))
+      this.#reindex()
+      await this.#persist()
+      this.logger.info?.('purged ' + removed.length + ' revoked client certificate(s)')
+      return removed.length
+    })
+  }
+
+  /**
    * 从 TLSSocket 读 peer 证书。
    * @param {import('node:tls').TLSSocket|any} socket
    * @returns {{serial:string, deviceId:string|null, name:string, fingerprint:string,
@@ -490,6 +526,7 @@ export class ClientPki {
     const payload = {
       version: REGISTRY_VERSION,
       caFingerprint: this.caSha256,
+      revoked: [...this.revokedTombstones].sort(),
       certs: this.certs.map((entry) => ({
         serial: entry.serial,
         deviceId: entry.deviceId,
@@ -577,14 +614,21 @@ export class ClientPki {
     }
     if (parsed !== undefined && this.#registryValid(parsed)) {
       const entries = this.#normalizeEntries(parsed.certs)
+      const tombstones = new Set()
+      for (const raw of Array.isArray(parsed.revoked) ? parsed.revoked : []) {
+        const serial = normalizeSerial(raw)
+        if (SERIAL_PATTERN.test(serial)) tombstones.add(serial)
+      }
       if (parsed.caFingerprint === this.caSha256) {
         this.certs = entries
+        this.revokedTombstones = tombstones
       } else {
         this.logger.warn?.(
           'client registry was issued by CA ' + String(parsed.caFingerprint).slice(0, 16) +
           '… but the current CA is ' + this.caSha256.slice(0, 16) + '…; dropping ' + entries.length + ' stale certificate(s)',
         )
         this.certs = []
+        this.revokedTombstones.clear()
       }
       this.#reindex()
       if (this.certs.length !== parsed.certs.length) void this.#persist()
@@ -595,6 +639,7 @@ export class ClientPki {
       if (present) this.#backupRegistry()
     }
     this.certs = []
+    this.revokedTombstones.clear()
     this.revokedSerials.clear()
     void this.#persist()
   }
@@ -652,7 +697,7 @@ export class ClientPki {
 
   /** 重建撤销 Set。 */
   #reindex() {
-    const revoked = new Set()
+    const revoked = new Set(this.revokedTombstones)
     for (const entry of this.certs) {
       if (entry.revokedAt !== null) revoked.add(entry.serial)
     }

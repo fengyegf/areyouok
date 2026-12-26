@@ -10,6 +10,7 @@
 
 import assert from 'node:assert/strict'
 import { X509Certificate } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { readFile, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { after, before, describe, it } from 'node:test'
@@ -421,6 +422,35 @@ describe('client PKI persistence', { skip: reason }, () => {
       assert.deepEqual(second.list(), [])
       assert.ok(logger.entries.some((entry) => entry.level === 'warn'), 'a broken registry must warn')
       await second.close()
+    } finally {
+      await resources.disposeAll()
+    }
+  })
+
+  it('purges revoked certificates from the list without un-revoking them', async () => {
+    const resources = createResources()
+    const dir = await makeTempDir(resources)
+    const { ensureClientPki } = await loadLib('mtls.js')
+    try {
+      const pki = await ensureClientPki({ dir, config: {}, logger: makeLogger() })
+      const active = await pki.issueForExport({ name: 'active cert', password: 'secret-1' })
+      const dead = await pki.issueForExport({ name: 'dead cert', password: 'secret-2' })
+      assert.equal(pki.revoke(dead.serial), true)
+      assert.equal(pki.list().length, 2)
+      assert.equal(await pki.purgeRevoked(), 1)
+      assert.deepEqual(pki.list().map((entry) => entry.serial), [active.serial])
+      assert.equal(pki.isRevokedSerial(dead.serial), true, 'a purged serial stays revoked')
+      assert.equal(pki.isRevokedSerial(active.serial), false)
+      assert.equal(existsSync(join(dir, 'mtls', 'keys', dead.serial + '.pem')), false, 'the stale private key is removed')
+      assert.equal(existsSync(join(dir, 'mtls', 'keys', active.serial + '.pem')), true, 'the active key stays')
+      await pki.close()
+      assert.equal(await pki.purgeRevoked(), 0)
+
+      const reloaded = await ensureClientPki({ dir, config: {}, logger: makeLogger() })
+      assert.deepEqual(reloaded.list().map((entry) => entry.serial), [active.serial])
+      assert.equal(reloaded.isRevokedSerial(dead.serial), true, 'the revocation tombstone persists across restarts')
+      assert.equal(reloaded.isRevokedSerial(active.serial), false)
+      await reloaded.close()
     } finally {
       await resources.disposeAll()
     }
