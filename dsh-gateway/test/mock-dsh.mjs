@@ -104,6 +104,7 @@ export const RPC_WIRE = Object.freeze({
   'session/cancel': { keys: ['request'] },
   'session/selectModel': { keys: ['request'] },
   'session/modelCatalog': { keys: [] },
+  'models/catalog': { keys: [] },
   'permissionPresets/catalog': { keys: [] },
   // `commands/execute` is a flat descriptor: scope `agentId` + two json args.
   'commands/execute': { keys: ['agentId', 'line', 'submittedAttachments'], flat: true },
@@ -1057,6 +1058,7 @@ export class MockDsh {
           },
         }
       case 'session/modelCatalog':
+      case 'models/catalog':
         return deepClone(this.modelCatalog)
       case 'permissionPresets/catalog':
         return deepClone(this.permissionCatalog)

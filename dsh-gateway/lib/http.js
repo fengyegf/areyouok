@@ -1765,7 +1765,15 @@ export class ApiServer {
   }
 
   async hModels({ res }) {
-    const value = await this.#dsh().call('session/modelCatalog', {})
+    let value
+    try {
+      // DSH 0.2.3-alpha.3 把模型目录从 Session 命名空间迁到 models/*。
+      value = await this.#dsh().call('models/catalog', {})
+    } catch (error) {
+      // 老宿主没有 models/catalog（404 not_found）时仍走旧的 Session 投影。
+      if (error?.code !== 'not_found') throw error
+      value = await this.#dsh().call('session/modelCatalog', {})
+    }
     writeJson(res, 200, { ok: true, catalog: value ?? null })
   }
 

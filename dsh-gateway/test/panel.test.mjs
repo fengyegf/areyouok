@@ -385,6 +385,18 @@ describe('in-app panel routes', { skip: reason }, () => {
     }
   })
 
+  it('accepts the authenticated Peer passed by the DSH 0.3 WebServer', async () => {
+    const { panelRejection } = await import('../lib/panel-routes.js')
+    const route = ctx.routes.get('/plugins/dsh-gateway/state')
+    assert.equal(route.auth, 'required')
+    // No Peer: the loopback/Host-Origin fallback still refuses a remote authority.
+    assert.equal(panelRejection(null, { headers: { host: 'remote.example' } }), 403)
+    // With a Peer the host already admitted the caller; do not authenticate twice.
+    assert.equal(panelRejection(null, {
+      headers: { host: 'remote.example', origin: 'https://remote.example' },
+    }, { id: 'peer-1' }), undefined)
+  })
+
   it('keeps the administrative surface off the LAN listener', async () => {
     const base = `http://127.0.0.1:${gateway.ports.lanPort}`
     for (const path of ['/admin', '/admin/api/state', '/plugins/dsh-gateway/state']) {

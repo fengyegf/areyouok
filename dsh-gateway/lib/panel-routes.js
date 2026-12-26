@@ -22,11 +22,13 @@
  * (docs/dsh-gateway-mtls.md §5.2): they call the ApiServer methods added by the
  * mTLS module, and answer `503 dsh_unavailable` when this build has no PKI.
  *
- * Every route repeats the host's own trust gate (`connection.requestRejection`,
- * which combines the Host/Origin fence with the browser login) before touching
- * anything. Without that service the routes fall back to a loopback/Host
- * self-check rather than running unguarded, so a Host without `connection`
- * still cannot be driven from another machine on the network.
+ * On DSH 0.3 the host WebServer enforces the route's `auth: 'required'` before
+ * dispatch and passes the admitted Peer to the handler; a defined Peer is the
+ * host's own trust decision. Older hosts that removed neither API still have
+ * `connection.requestRejection` (Host/Origin fence + browser login), which is
+ * preferred when no Peer is supplied. Without either, the routes fall back to
+ * a loopback/Host self-check rather than running unguarded, so a Host without
+ * `connection` still cannot be driven from another machine on the network.
  *
  * The response envelope matches `/v1`: `{ok:true, …}` or
  * `{ok:false, error:{code,message}}`.
@@ -56,15 +58,19 @@ function isLoopbackAuthority(value) {
 /**
  * Decide whether one panel request may proceed.
  *
+ * A Peer passed by the WebServer means the host already authenticated the
+ * request (auth: 'required'). Otherwise, the legacy
  * `connection.requestRejection(request)` is the host's own answer (403 for an
  * untrusted Host/Origin, 401 for an unauthenticated browser) and is preferred
- * whenever the service exists. Without it, only a loopback authority with a
- * same-origin `Origin` (or none) is accepted.
+ * whenever the service exists. Without either, only a loopback authority with
+ * a same-origin `Origin` (or none) is accepted.
  * @param {object|null} connection - `ctx.get('connection')`, may be undefined.
  * @param {import('node:http').IncomingMessage} req
+ * @param {object} [peer] - Peer admitted by the host WebServer, when present.
  * @returns {number|undefined} rejection status, or undefined to proceed.
  */
-export function panelRejection(connection, req) {
+export function panelRejection(connection, req, peer) {
+  if (peer !== undefined && peer !== null) return undefined
   const headers = req?.headers ?? {}
   if (connection !== null && connection !== undefined && typeof connection.requestRejection === 'function') {
     try {
@@ -192,7 +198,8 @@ export function mountPanel({ ctx, api, logger }) {
     const dispose = ctx.webServer.register({
       kind: 'exact',
       path,
-      handler: async (req, res) => {
+      auth: 'required',
+      handler: async (req, res, peer) => {
         try {
           if (req.method === 'OPTIONS') {
             if (res.headersSent || res.destroyed) return
@@ -212,7 +219,7 @@ export function mountPanel({ ctx, api, logger }) {
             }, { allow: allowed.join(', ') })
             return
           }
-          const rejection = panelRejection(connection(), req)
+          const rejection = panelRejection(connection(), req, peer)
           if (rejection !== undefined) {
             fail(res, rejection, rejection === 401 ? 'unauthenticated' : 'forbidden_source', 'this request is not authorized')
             return

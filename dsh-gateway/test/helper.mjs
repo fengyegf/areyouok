@@ -189,7 +189,11 @@ export function makeCtx(options) {
       if (name === 'connection') return connection
       return undefined
     },
-    emit(name, ...args) {
+    emit(first, ...rest) {
+      // Cordis 允许把事件源作为 thisArg 传入：emit(webServer, 'name', ...args)。
+      // 测试事件总线只需要沿用它的事件名与参数分发，忽略 thisArg。
+      const name = typeof first === 'string' ? first : rest[0]
+      const args = typeof first === 'string' ? rest : rest.slice(1)
       const set = listeners.get(name)
       if (set === undefined) return
       for (const handler of [...set]) handler(...args)

@@ -452,22 +452,62 @@ export class DshLoopbackClient {
     return pair
   }
 
-  /** 取带 launch token 的 URL（`ctx.connection.authenticatedUrl`）。 */
+  /**
+   * 取带 launch token 的 URL。
+   *
+   * DSH 0.2.2-rc.2 把 Token 登录入口做成 `webserver/entry-url` 监听器，并从
+   * Connection 移除了 `authenticatedUrl`。优先用旧 API（旧宿主仍兼容），
+   * 没有时走 entry-url 事件，由 Token 提供方贡献带一次性 token 的入口。
+   */
   _authenticatedUrl() {
     const connection = this.ctx?.connection
-    if (typeof connection?.authenticatedUrl !== 'function') {
-      throw new DshCallError('no_connection', 'authenticatedUrl', 'connection.authenticatedUrl is unavailable')
-    }
-    try {
-      const url = connection.authenticatedUrl(this.origin)
-      if (typeof url !== 'string' || url === '') {
-        throw new Error('authenticatedUrl returned an empty value')
+    if (typeof connection?.authenticatedUrl === 'function') {
+      try {
+        const url = connection.authenticatedUrl(this.origin)
+        if (typeof url !== 'string' || url === '') {
+          throw new Error('authenticatedUrl returned an empty value')
+        }
+        return url
+      } catch (error) {
+        if (error instanceof DshCallError) throw error
+        throw new DshCallError('auth_url_failed', 'authenticatedUrl', error?.message ?? String(error))
       }
-      return url
+    }
+    return this._entryUrl()
+  }
+
+  /**
+   * 收集认证提供方通过 `webserver/entry-url` 贡献的登录入口，挑出与 DSH
+   * origin 同一 authority、带单个非空 token 的那一条。
+   */
+  _entryUrl() {
+    const webServer = this.ctx?.webServer
+    if (webServer === undefined || webServer === null || typeof this.ctx?.emit !== 'function') {
+      throw new DshCallError('no_connection', 'webserver/entry-url', 'no authentication entry URL provider is available')
+    }
+    const entries = []
+    try {
+      // 与 WebApp 的发布方式一致：事件以 webServer 实例为 this，供按实例隔离的
+      // 监听器收到；Token 的监听器同步追加自己的签名入口。
+      this.ctx.emit(webServer, 'webserver/entry-url', this.origin, entries)
     } catch (error) {
       if (error instanceof DshCallError) throw error
-      throw new DshCallError('auth_url_failed', 'authenticatedUrl', error?.message ?? String(error))
+      throw new DshCallError('auth_url_failed', 'webserver/entry-url', error?.message ?? String(error))
     }
+    const root = new URL(this.origin)
+    for (const entry of Array.isArray(entries) ? entries : []) {
+      if (entry === null || typeof entry !== 'object' || typeof entry.url !== 'string') continue
+      try {
+        const url = new URL(entry.url)
+        if (url.origin !== root.origin || url.pathname !== root.pathname) continue
+        if (url.searchParams.getAll('token').length !== 1) continue
+        const token = url.searchParams.get('token')
+        if (typeof token === 'string' && token !== '') return url.href
+      } catch {
+        // 忽略贡献方给出的畸形 URL，继续看下一条。
+      }
+    }
+    throw new DshCallError('no_connection', 'webserver/entry-url', 'no token authentication entry URL was contributed')
   }
 
   // ---------------------------------------------------------------------------
