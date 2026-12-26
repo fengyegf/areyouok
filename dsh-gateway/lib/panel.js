@@ -75,6 +75,78 @@ function isAdvertisable(address) {
 }
 
 /**
+ * Adapter names that belong to virtual switches, tunnels or VPN clients.
+ *
+ * Their addresses are real sockets on this machine, but they are not the
+ * interface a phone on the Wi-Fi LAN can dial. Windows in particular gives
+ * every VMware virtual switch a `192.168.x.1` address, so ranking private
+ * ranges alone picks `VMnet1` over the actual WLAN adapter. The names are
+ * matched case-insensitively across the common Windows, Linux and macOS
+ * spellings; a renamed virtual adapter is still caught by its OUI below.
+ */
+const VIRTUAL_INTERFACE_NAME = /(?:vmware|vmnet|virtualbox|vbox|hyper-v|vethernet|\bwsl\b|docker|podman|virbr|veth|bridge|tailscale|zerotier|wireguard|clash|mihomo|sing-box|wintun|openvpn|anyconnect|fortinet|sangfor|easyconnect|teredo|isatap|bluetooth|蓝牙|awdl|llw|anpi|warp|虚拟|(?:^|[\s_-])tun\d*(?:$|[\s_-])|(?:^|[\s_-])tap\d*(?:$|[\s_-])|^utun\d*$|^wg\d+$|^br[-_]|^vpn|vpn\d*$|^ppp\d*$|^zt[a-z0-9]*$)/i
+
+/** MAC prefixes issued to hypervisor/virtual-switch vendors. */
+const VIRTUAL_MAC_PREFIXES = [
+  '00:50:56', // VMware
+  '00:0c:29', // VMware
+  '00:05:69', // VMware
+  '00:1c:14', // VMware
+  '00:15:5d', // Hyper-V
+  '00:1c:42', // Parallels
+  '08:00:27', // VirtualBox
+  '0a:00:27', // VirtualBox host-only
+  '02:42:', // Docker
+]
+
+/** Whether one interface is a virtual switch, tunnel or VPN rather than the LAN NIC. */
+function isVirtualInterface(name, entry) {
+  if (VIRTUAL_INTERFACE_NAME.test(String(name ?? ''))) return true
+  const mac = String(entry?.mac ?? '').toLowerCase()
+  return VIRTUAL_MAC_PREFIXES.some((prefix) => mac.startsWith(prefix))
+}
+
+/** Prefix length of one IPv6 address, from `cidr` or its `netmask`. */
+function ipv6PrefixLength(entry) {
+  const match = /\/\s*(\d{1,3})\s*$/.exec(String(entry?.cidr ?? ''))
+  if (match !== null) {
+    const bits = Number(match[1])
+    if (bits >= 0 && bits <= 128) return bits
+  }
+  const mask = String(entry?.netmask ?? '')
+  if (!mask.includes(':')) return null
+  let bits = 0
+  for (const group of mask.split(':')) {
+    const value = Number.parseInt(group === '' ? '0' : group, 16)
+    if (!Number.isFinite(value)) return null
+    for (let rest = value; rest > 0; rest >>>= 1) bits += rest & 1
+  }
+  return bits
+}
+
+/**
+ * Lower is better. Real adapters always outrank virtual ones; inside each
+ * group the private ranges keep their old order. For global IPv6 a delegated
+ * /64 (the stable SLAAC address) comes before a /128 DHCPv6 lease or rotating
+ * privacy address, so the public URL does not churn with a short lease.
+ */
+function addressPriority(address, entry, virtual) {
+  const penalty = virtual ? 10 : 0
+  if (!address.includes(':')) {
+    const [a, b] = address.split('.').map((part) => Number(part))
+    if (a === 192 && b === 168) return 0 + penalty
+    if (a === 10) return 1 + penalty
+    if (a === 172 && b >= 16 && b <= 31) return 2 + penalty
+    if (a === 100 && b >= 64 && b <= 127) return 3 + penalty
+    return 4 + penalty
+  }
+  if (/^f[cd][0-9a-f]{2}:/.test(address)) return 5 + penalty
+  const prefix = ipv6PrefixLength(entry)
+  const lease = prefix !== null && prefix <= 64 ? 0 : 1
+  return lease + penalty
+}
+
+/**
  * Enumerate this machine's addresses, split into LAN and public buckets.
  *
  * LAN means "private/link-local/ULA and therefore reachable over plain HTTP
@@ -82,6 +154,9 @@ function isAdvertisable(address) {
  * TUN/fake-ip ranges, tunnels, benchmark and documentation prefixes) are dropped
  * instead of being advertised: a wrong public URL is worse than no public URL,
  * because the QR looks valid while every connection attempt fails.
+ * Virtual switches and tunnels that remain are ordered after the real LAN/WAN
+ * adapters, because a phone on the Wi-Fi cannot reach VMware's `192.168.x.1`
+ * even though it is a private address on this machine.
  * @param {Record<string, Array<object>|undefined>} [interfaces] - `os.networkInterfaces()` seam for tests.
  * @returns {{lan:string[], public:string[], all:string[]}}
  */
@@ -92,7 +167,7 @@ export function enumerateAddresses(interfaces = networkInterfaces()) {
   if (table === null || typeof table !== 'object') table = {}
   const seenLan = new Set()
   const seenPublic = new Set()
-  for (const addresses of Object.values(table)) {
+  for (const [name, addresses] of Object.entries(table)) {
     for (const entry of addresses ?? []) {
       if (entry === null || typeof entry !== 'object' || entry.internal) continue
       const raw = String(entry.address ?? '')
@@ -101,40 +176,33 @@ export function enumerateAddresses(interfaces = networkInterfaces()) {
       if (!isAdvertisable(address)) continue
       const kind = classifyAddress(address)
       if (kind === 'loopback') continue
+      const priority = addressPriority(address, entry, isVirtualInterface(name, entry))
       if (kind === 'lan') {
         if (!seenLan.has(address)) {
           seenLan.add(address)
-          lan.push(address)
+          lan.push({ address, priority })
         }
       } else if (!seenPublic.has(address)) {
         seenPublic.add(address)
-        publicList.push(address)
+        publicList.push({ address, priority })
       }
     }
   }
-  // Order candidates by usefulness for a phone on the same network. Home Wi-Fi
-  // (192.168/16) almost always wins; 10/8 is often a real office LAN while
-  // 172.16/12 is frequently a WSL/Hyper-V/Docker virtual switch; CGNAT
-  // (100.64/10, Tailscale) and IPv6 last.
+  // Order candidates by usefulness for a phone on the same network. The real
+  // adapter wins over VMware/Hyper-V/WSL/Tailscale switches first; within the
+  // real ones home Wi-Fi (192.168/16) wins, then 10/8, 172.16/12, CGNAT
+  // (100.64/10) and IPv6 ULA.
   //
   // The public bucket ranks the other way round: a global IPv6 address is the
-  // address a phone on mobile data can actually reach, so it must come before
-  // any stray public-looking IPv4 (which is why it is rank 0, not rank 6).
-  const rank = (address) => {
-    if (!address.includes(':')) {
-      const [a, b] = address.split('.').map((part) => Number(part))
-      if (a === 192 && b === 168) return 0
-      if (a === 10) return 1
-      if (a === 172 && b >= 16 && b <= 31) return 2
-      if (a === 100 && b >= 64 && b <= 127) return 3
-      return 4
-    }
-    if (/^f[cd][0-9a-f]{2}:/.test(address)) return 5
-    return 0
-  }
-  lan.sort((left, right) => rank(left) - rank(right) || left.localeCompare(right))
-  publicList.sort((left, right) => rank(left) - rank(right) || left.localeCompare(right))
-  return { lan, public: publicList, all: [...lan, ...publicList] }
+  // address a phone on mobile data can actually reach. A stable /64 beats
+  // the shorter-lived /128 lease or privacy address, and both come before any
+  // stray public-looking IPv4.
+  const byPriority = (left, right) => left.priority - right.priority || left.address.localeCompare(right.address)
+  lan.sort(byPriority)
+  publicList.sort(byPriority)
+  const lanAddresses = lan.map((entry) => entry.address)
+  const publicAddresses = publicList.map((entry) => entry.address)
+  return { lan: lanAddresses, public: publicAddresses, all: [...lanAddresses, ...publicAddresses] }
 }
 
 /**

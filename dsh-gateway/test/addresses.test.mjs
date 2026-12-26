@@ -18,14 +18,14 @@ import { describe, it } from 'node:test'
 import { enumerateAddresses, formatHost, preferStable } from '../lib/panel.js'
 
 /** Build one `os.networkInterfaces()` entry list. */
-function entries(pairs) {
-  return pairs.map(([address, family]) => ({
+function entries(pairs, mac = '00:00:00:00:00:00') {
+  return pairs.map(([address, family, cidr = '']) => ({
     address,
     family,
     internal: false,
-    mac: '00:00:00:00:00:00',
+    mac,
     netmask: '',
-    cidr: '',
+    cidr,
   }))
 }
 
@@ -48,6 +48,39 @@ const TABLE = {
     ['fd7a:115c:a1e0::172c:4879', 'IPv6'],
   ]),
   'vEthernet (WSL)': entries([['172.29.80.1', 'IPv4']]),
+}
+
+/** The adapter table observed on the Windows host where the bug was reported. */
+const VIRTUAL_SWITCH_TABLE = {
+  'VMware Network Adapter VMnet1': entries(
+    [['192.168.137.1', 'IPv4', '192.168.137.1/24']],
+    '00:50:56:c0:00:01',
+  ),
+  'VMware Network Adapter VMnet8': entries(
+    [['192.168.2.1', 'IPv4', '192.168.2.1/24']],
+    '00:50:56:c0:00:08',
+  ),
+  'vEthernet (Default Switch)': entries(
+    [['172.30.176.1', 'IPv4', '172.30.176.1/20']],
+    '00:15:5d:bc:85:58',
+  ),
+  'vEthernet (WSL (Hyper-V firewall))': entries(
+    [['172.29.80.1', 'IPv4', '172.29.80.1/20']],
+    '00:15:5d:ff:56:09',
+  ),
+  Tailscale: entries([
+    ['100.111.72.120', 'IPv4', '100.111.72.120/32'],
+    ['fd7a:115c:a1e0::172c:4879', 'IPv6', 'fd7a:115c:a1e0::172c:4879/128'],
+  ]),
+  WLAN: entries([
+    ['240e:398:b4d4:9ef0::a51', 'IPv6', '240e:398:b4d4:9ef0::a51/128'],
+    ['240e:398:b4d4:9ef0:b5e7:2115:36b0:685f', 'IPv6', '240e:398:b4d4:9ef0:b5e7:2115:36b0:685f/64'],
+    ['240e:398:b4d4:9ef0:d021:c076:9559:ff74', 'IPv6', '240e:398:b4d4:9ef0:d021:c076:9559:ff74/128'],
+    ['192.168.31.248', 'IPv4', '192.168.31.248/24'],
+  ], '14:13:33:1e:4e:61'),
+  'Teredo Tunneling Pseudo-Interface': entries([
+    ['2001:0:14c9:d502:43:e4e3:82b9:d245', 'IPv6', '2001:0:14c9:d502:43:e4e3:82b9:d245/64'],
+  ]),
 }
 
 describe('advertised addresses', () => {
@@ -81,6 +114,27 @@ describe('advertised addresses', () => {
     assert.ok(lan.includes('172.29.80.1'))
     assert.ok(lan.includes('100.111.72.120'), 'Tailscale CGNAT stays reachable as a LAN candidate')
     assert.ok(lan.includes('fd7a:115c:a1e0::172c:4879'), 'a ULA is a LAN address')
+  })
+
+  it('advertises the real WLAN address, not the VMware 192.168.137.1 switch', () => {
+    const { lan, public: publicList } = enumerateAddresses(VIRTUAL_SWITCH_TABLE)
+    assert.equal(lan[0], '192.168.31.248', 'the default-route WLAN must lead the LAN URL and QR')
+    assert.ok(lan.indexOf('192.168.31.248') < lan.indexOf('192.168.137.1'), 'VMnet1 stays a fallback, not the primary')
+    assert.ok(lan.indexOf('192.168.31.248') < lan.indexOf('172.29.80.1'), 'WSL stays a fallback')
+    assert.ok(lan.indexOf('192.168.31.248') < lan.indexOf('100.111.72.120'), 'Tailscale stays a fallback')
+    assert.deepEqual(publicList, [
+      '240e:398:b4d4:9ef0:b5e7:2115:36b0:685f',
+      '240e:398:b4d4:9ef0::a51',
+      '240e:398:b4d4:9ef0:d021:c076:9559:ff74',
+    ])
+  })
+
+  it('recognises a renamed VMware switch by its MAC OUI', () => {
+    const { lan } = enumerateAddresses({
+      'Ethernet 3': entries([['192.168.137.1', 'IPv4', '192.168.137.1/24']], '00:50:56:c0:00:01'),
+      WLAN: entries([['192.168.31.248', 'IPv4', '192.168.31.248/24']], '14:13:33:1e:4e:61'),
+    })
+    assert.equal(lan[0], '192.168.31.248')
   })
 
   it('reports an empty public bucket when the only candidates are virtual', () => {
