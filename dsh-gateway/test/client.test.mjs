@@ -7,6 +7,8 @@
  *
  *   - the factory registers into `plugins.row.config` under the keys the
  *     Plugins page dispatches (both spellings of this package's name),
+ *   - the Settings page and its nav glyph wait for their two slots
+ *     independently, so declaration order cannot dispose the page,
  *   - the dictionaries reach the locale service,
  *   - the `summary` view is a one-liner and the `page` view renders the loading
  *     state before its first snapshot arrives,
@@ -212,7 +214,7 @@ function jsonResponse(body, status = 200) {
 }
 
 /** Load the bundle with stubs and return its exported module plus the recorders. */
-function loadClient() {
+function loadClient({ deferSlots = false } = {}) {
   /** @type {any} */
   let loaded = null
   const React = makeReact()
@@ -221,16 +223,45 @@ function loadClient() {
   const yielded = []
   const effects = []
   const injects = []
+  const declaredSlots = new Set()
+  const pendingInjects = new Map()
+  const failures = []
+  const runInject = (slot, callback) => {
+    const beforeRegistrations = registrations.length
+    const beforeYielded = yielded.length
+    try {
+      const effect = callback()
+      if (typeof effect === 'function') yielded.push(effect)
+      else if (effect !== undefined && effect !== null) {
+        for (const entry of effect) {
+          if (entry !== undefined) yielded.push(entry)
+        }
+      }
+    } catch (error) {
+      if (!deferSlots) throw error
+      // The real service installs inject effects transactionally: one throwing
+      // registration also removes what the callback registered before it.
+      registrations.length = beforeRegistrations
+      yielded.length = beforeYielded
+      failures.push({ slot, error })
+    }
+  }
   const slots = {
     inject(slot, callback) {
       injects.push(slot)
-      const generator = callback();
-      for (const entry of generator) {
-        if (entry !== undefined) yielded.push(entry)
+      if (deferSlots && !declaredSlots.has(slot)) {
+        const pending = pendingInjects.get(slot) ?? []
+        pending.push(callback)
+        pendingInjects.set(slot, pending)
+        return () => {}
       }
+      runInject(slot, callback)
       return () => {};
     },
     register(options, component) {
+      if (deferSlots && !declaredSlots.has(options.name)) {
+        throw new Error(`slot "${options.name}" is not declared`)
+      }
       registrations.push({ options, component })
       // The real service returns a disposer; a `function*` injection yields it.
       return () => {};
@@ -277,7 +308,14 @@ function loadClient() {
     }),
     slots,
   }
-  return { definition: loaded, module, ctx, registrations, yielded, dictionaries, effects, injects, React }
+  /** Simulate the shell declaring one slot, running every waiting injection. */
+  const declare = (slot) => {
+    declaredSlots.add(slot)
+    const pending = pendingInjects.get(slot) ?? []
+    pendingInjects.delete(slot)
+    for (const callback of pending) runInject(slot, callback)
+  }
+  return { definition: loaded, module, ctx, registrations, yielded, dictionaries, effects, injects, failures, declare, React }
 }
 
 describe('panel client bundle', () => {
@@ -295,7 +333,7 @@ describe('panel client bundle', () => {
     const { module, ctx, registrations, yielded, dictionaries, effects, injects } = loadClient()
     module.apply(ctx)
     // The Settings dialog is the destination; the plugin row keeps its page.
-    assert.deepEqual(injects, ['settings.section', 'plugins.row.config'])
+    assert.deepEqual(injects, ['settings.section', 'settings.section.icon', 'plugins.row.config'])
     const section = registrations.filter((entry) => entry.options.name === 'settings.section')
     assert.equal(section.length, 1)
     assert.equal(section[0].options.id, 'dsh-gateway')
@@ -329,6 +367,31 @@ describe('panel client bundle', () => {
     // The stylesheet is an effect so a reload replaces it instead of stacking.
     assert.equal(effects.length, 2)
     assert.ok(effects.every((entry) => typeof entry.dispose === 'function'))
+  })
+
+  it('keeps the Settings page when settings.section is declared before its icon slot', () => {
+    const { module, ctx, registrations, injects, failures, declare } = loadClient({ deferSlots: true })
+    module.apply(ctx)
+    // DSH 0.3.0-rc.5 commits `settings.section` while the icon slot declared
+    // by the sidebar package is not available yet.
+    declare('settings.section')
+    assert.equal(failures.length, 0)
+    const section = registrations.filter((entry) => entry.options.name === 'settings.section')
+    assert.equal(section.length, 1)
+    assert.equal(section[0].options.id, 'dsh-gateway')
+    assert.equal(registrations.filter((entry) => entry.options.name === 'settings.section.icon').length, 0)
+    // The glyph registers later, once its own slot is declared, and matches
+    // the page id the shell filters it by.
+    declare('settings.section.icon')
+    assert.equal(failures.length, 0)
+    const icon = registrations.filter((entry) => entry.options.name === 'settings.section.icon')
+    assert.equal(icon.length, 1)
+    assert.equal(icon[0].options.id, section[0].options.id)
+    // The plugin row page is likewise independent of the two Settings slots.
+    declare('plugins.row.config')
+    assert.equal(failures.length, 0)
+    assert.equal(registrations.filter((entry) => entry.options.name === 'plugins.row.config').length, 2)
+    assert.deepEqual(injects, ['settings.section', 'settings.section.icon', 'plugins.row.config'])
   })
 
   it('renders a one-liner for the row summary and the loading state on the page', async () => {

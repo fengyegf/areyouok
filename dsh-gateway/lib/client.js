@@ -1323,10 +1323,16 @@ window.__ModuleLoader__.load({
          * throws. No version check: a version string turns "not supported here"
          * into "never registers anywhere".
          *
-         * The page and its nav glyph register from the same callback because the
-         * shell renders `settings.section.icon` with `{ only: row.id }` — the
-         * glyph's cell only exists while this page's id does, and one fiber
-         * disposes both.
+         * The page and its nav glyph are separate injections. The shell renders
+         * `settings.section.icon` with `{ only: row.id }`, but the two slots are
+         * declared by different packages and in no guaranteed order: DSH
+         * 0.3.0-rc.5 commits `settings.section` before `settings.section.icon`
+         * exists. Registering the glyph inside the page callback makes the icon
+         * registration throw "slot is not declared", which transactionally
+         * disposes the page that was just registered — the Settings entry then
+         * vanishes even though the bundle loaded. Waiting on each declaration
+         * independently keeps the page alive and still pairs the glyph by id
+         * for as long as this fiber lives.
          *
          * `surface: 'settings'` is load-bearing: `GatewayPanel` drops its own
          * card header on that surface (the shell draws the title and close
@@ -1340,6 +1346,8 @@ window.__ModuleLoader__.load({
             locale: NS,
             inject: () => ({ t, surface: 'settings' }),
           }, GatewayPanel);
+        });
+        ctx.slots.inject('settings.section.icon', function* registerIcon() {
           yield ctx.slots.register({
             name: 'settings.section.icon',
             id: SECTION_ID,
