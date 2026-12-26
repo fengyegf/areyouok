@@ -4,8 +4,9 @@
  * The APK pins the certificate SHA-256 fingerprint that is embedded in the
  * pairing QR code, so the certificate must stay stable across restarts: the
  * generated key/cert pair is persisted under `$DSH_HOME/dsh-gateway/tls/` and
- * only regenerated when the stored material is missing, broken, or no longer
- * covers the names the operator configured.
+ * only regenerated when the stored material is missing, broken, no longer
+ * covers the names the operator configured, or no longer covers the public IP
+ * address currently advertised to clients.
  *
  * A rotating address is the normal case for a public entry point: an IPv6
  * delegated by the ISP changes on every lease, so the phone dials a DDNS name
@@ -19,7 +20,8 @@
  *   - gather subjectAltName entries for localhost, the host name, every
  *     configured `certDomains` name and every non-internal interface address
  *     (IPv4 + IPv6),
- *   - regenerate when the stored certificate no longer covers those names,
+ *   - regenerate when the stored certificate no longer covers those names or
+ *     the current public address,
  *   - generate a self-signed certificate with `selfsigned`,
  *   - return `{ key, cert, fingerprint, created, certPath, keyPath }` where the
  *     fingerprint is the SHA-256 hex of the DER bytes (what the APK pins).
@@ -33,6 +35,7 @@
 
 import { createHash, X509Certificate } from 'node:crypto'
 import { readFileSync } from 'node:fs'
+import { isIP } from 'node:net'
 import { networkInterfaces, hostname } from 'node:os'
 import { join } from 'node:path'
 import { createSecureContext } from 'node:tls'
@@ -94,9 +97,10 @@ export function certificateBase64Url(pem) {
  * when the address itself is not stable.
  * @param {string} [commonName]
  * @param {string[]} [extraDomains] - names from `certDomains`, already normalized.
+ * @param {Record<string, Array<object>|undefined>} [interfaces] - `os.networkInterfaces()` seam for tests.
  * @returns {{ dns: string[], ips: string[] }}
  */
-export function localSubjectAltNames(commonName = hostname(), extraDomains = []) {
+export function localSubjectAltNames(commonName = hostname(), extraDomains = [], interfaces) {
   const dns = new Set()
   const ips = new Set(['127.0.0.1', '::1'])
   const base = String(commonName || '').trim()
@@ -111,13 +115,16 @@ export function localSubjectAltNames(commonName = hostname(), extraDomains = [])
   } else {
     dns.add('localhost')
   }
-  let interfaces = {}
-  try {
-    interfaces = networkInterfaces()
-  } catch {
-    interfaces = {}
+  let table = interfaces
+  if (table === undefined || table === null) {
+    try {
+      table = networkInterfaces()
+    } catch {
+      table = {}
+    }
   }
-  for (const addresses of Object.values(interfaces)) {
+  if (typeof table !== 'object') table = {}
+  for (const addresses of Object.values(table)) {
     for (const address of addresses ?? []) {
       if (address === null || typeof address !== 'object' || address.internal) continue
       const value = String(address.address ?? '').split('%')[0]
@@ -135,8 +142,8 @@ export function localSubjectAltNames(commonName = hostname(), extraDomains = [])
 }
 
 /** Build the `selfsigned` extension set, including SAN. */
-function buildExtensions(commonName, extraDomains) {
-  const { dns, ips } = localSubjectAltNames(commonName, extraDomains)
+function buildExtensions(commonName, extraDomains, interfaces) {
+  const { dns, ips } = localSubjectAltNames(commonName, extraDomains, interfaces)
   const altNames = []
   for (const value of dns) altNames.push({ type: 2, value })
   for (const value of ips) altNames.push({ type: 7, ip: value })
@@ -179,7 +186,7 @@ function readIfExists(file) {
  *
  * @param {string} dir - gateway data directory (`$DSH_HOME/dsh-gateway`).
  * @param {{info?:Function,warn?:Function,error?:Function,debug?:Function}} [logger]
- * @param {{commonName?:string, certDomains?:string[], force?:boolean}} [options]
+ * @param {{commonName?:string, certDomains?:string[], force?:boolean, interfaces?:object, requiredIps?:string[]}} [options]
  * @returns {Promise<{key:string,cert:string,fingerprint:string,created:boolean,certPath:string,keyPath:string,domains:string[]}|null>}
  *   material package, or `null` when generation failed (HTTPS edge degrades).
  */
@@ -188,6 +195,7 @@ export async function ensureTlsMaterial(dir, logger, options = {}) {
     ? options.commonName.trim()
     : hostname()
   const domains = localDomainsOf(options.certDomains)
+  const requiredIps = Array.isArray(options.requiredIps) ? options.requiredIps : []
   const tlsDir = join(dir, 'tls')
   const certPath = join(tlsDir, 'cert.pem')
   const keyPath = join(tlsDir, 'key.pem')
@@ -199,13 +207,15 @@ export async function ensureTlsMaterial(dir, logger, options = {}) {
     if (cert !== null && key !== null && loadUsableMaterial(cert, key)) {
       const fingerprint = fingerprintOfPem(cert)
       const stored = [...certificateDnsNames(cert)]
-      if (fingerprint !== null && coversDomains(stored, domains)) {
+      const storedIps = certificateIpAddresses(cert)
+      if (fingerprint !== null && coversDomains(stored, domains) && coversAddresses(storedIps, requiredIps)) {
         return { key, cert, fingerprint, created: false, certPath, keyPath, domains: stored }
       }
-      // A stored certificate that does not name the configured DDNS host would
-      // fail every host-name check, and pinning it again is worse than a new
-      // certificate: regenerate instead of silently serving the stale one.
-      logger?.warn?.('stored TLS certificate does not cover the configured certDomains; regenerating')
+      // A stored certificate that misses the configured DDNS host or today's
+      // public IP would fail hostname verification. The old one was issued on
+      // another network; pinning it again is worse than a new certificate, so
+      // regenerate instead of silently serving the stale SAN.
+      logger?.warn?.('stored TLS certificate does not cover the configured certDomains or current public address; regenerating')
     } else if (cert !== null || key !== null) {
       logger?.warn?.('TLS material is incomplete or invalid; regenerating certificate')
     }
@@ -219,7 +229,7 @@ export async function ensureTlsMaterial(dir, logger, options = {}) {
         days: CERT_DAYS,
         keySize: KEY_SIZE,
         algorithm: 'sha256',
-        extensions: buildExtensions(commonName, domains),
+        extensions: buildExtensions(commonName, domains, options.interfaces),
       },
     )
   } catch (error) {
@@ -326,6 +336,59 @@ export function certificateDnsNames(pem) {
   return [...new Set(names.filter((name) => name !== ''))]
 }
 
+/** Canonical lowercase form of an IPv4/IPv6 literal, or `''` when it is not an IP. */
+function canonicalIp(value) {
+  const raw = String(value ?? '').trim().replace(/^\[|\]$/g, '')
+  const family = isIP(raw)
+  if (family === 4) return raw
+  if (family !== 6) return ''
+  try {
+    return new URL(`http://[${raw}]/`).hostname.slice(1, -1)
+  } catch {
+    return raw.toLowerCase()
+  }
+}
+
+/**
+ * IP addresses carried by one PEM certificate's subjectAltName.
+ * Node prints SAN IPv6 as expanded uppercase, so entries are canonicalized
+ * before callers compare them with `os.networkInterfaces()` values.
+ * @param {string} pem
+ * @returns {string[]}
+ */
+export function certificateIpAddresses(pem) {
+  let addresses = []
+  try {
+    const parsed = new X509Certificate(pem)
+    const san = typeof parsed.subjectAltName === 'string' ? parsed.subjectAltName : ''
+    addresses = san
+      .split(',')
+      .map((entry) => entry.trim())
+      .filter((entry) => /^IP Address:/i.test(entry))
+      .map((entry) => canonicalIp(entry.slice('IP Address:'.length)))
+      .filter((address) => address !== '')
+  } catch {
+    return []
+  }
+  return [...new Set(addresses)]
+}
+
+/**
+ * Whether the certificate already covers every address a client may dial.
+ * IPv6 forms are compared canonically (`0:0:…:1` and `::1` are the same host).
+ * @param {string[]} present - addresses from {@link certificateIpAddresses}.
+ * @param {string[]} wanted - currently advertised public addresses.
+ * @returns {boolean}
+ */
+export function coversAddresses(present, wanted) {
+  if (!Array.isArray(wanted) || wanted.length === 0) return true
+  const have = new Set((Array.isArray(present) ? present : []).map(canonicalIp).filter((address) => address !== ''))
+  return wanted.every((address) => {
+    const normalized = canonicalIp(address)
+    return normalized === '' || have.has(normalized)
+  })
+}
+
 /**
  * Whether one certificate already names every configured domain.
  *
@@ -350,6 +413,8 @@ export default {
   certificateBase64Url,
   localSubjectAltNames,
   certificateDnsNames,
+  certificateIpAddresses,
+  coversAddresses,
   readDomainsFile,
   writeDomainsFile,
   coversDomains,

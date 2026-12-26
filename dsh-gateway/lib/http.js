@@ -2397,7 +2397,11 @@ export class ApiServer {
     if (this.dir === '' || (Number(this.config.httpsPort) || 0) === 0) return null
     let material = null
     try {
-      material = await ensureTlsMaterial(this.dir, this.logger, { certDomains: domains })
+      const primaryPublic = enumerateAddresses().public[0]
+      material = await ensureTlsMaterial(this.dir, this.logger, {
+        certDomains: domains,
+        requiredIps: primaryPublic === undefined ? [] : [primaryPublic],
+      })
     } catch (error) {
       this.logger.warn?.(`certificate re-issue failed: ${error?.message ?? error}`)
       return null

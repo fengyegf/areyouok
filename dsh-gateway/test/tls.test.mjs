@@ -30,6 +30,8 @@ describe('tls.js', { skip: reason }, async () => {
     formatFingerprint,
     localSubjectAltNames,
     certificateDnsNames,
+    certificateIpAddresses,
+    coversAddresses,
     coversDomains,
     pemToDer,
   } = tlsModule
@@ -50,6 +52,12 @@ describe('tls.js', { skip: reason }, async () => {
   })
 
   const subDir = () => join(dir, `tls-${Math.random().toString(16).slice(2)}`)
+  const fakeInterfaces = (ipv4, ipv6) => ({
+    WLAN: [
+      { address: ipv4, family: 'IPv4', internal: false, mac: '14:13:33:1e:4e:61', netmask: '', cidr: '' },
+      { address: ipv6, family: 'IPv6', internal: false, mac: '14:13:33:1e:4e:61', netmask: '', cidr: '' },
+    ],
+  })
 
   it('generates and persists a self-signed certificate', async () => {
     const target = subDir()
@@ -191,6 +199,45 @@ describe('tls.js', { skip: reason }, async () => {
     const second = await ensureTlsMaterial(target, logger, { certDomains: [] })
     assert.equal(second.created, false)
     assert.equal(second.fingerprint, first.fingerprint)
+  })
+
+  it('re-issues stale material when the advertised public address changes', async () => {
+    const target = subDir()
+    const oldIp = '240e:398:b4d4:9ef0::a51'
+    const newIp = '240e:398:b4d4:9ef0:b5e7:2115:36b0:685f'
+    const first = await ensureTlsMaterial(target, logger, {
+      interfaces: fakeInterfaces('192.168.31.248', oldIp),
+      requiredIps: [oldIp],
+    })
+    assert.equal(first.created, true)
+    assert.ok(certificateIpAddresses(first.cert).includes(oldIp))
+    const again = await ensureTlsMaterial(target, logger, {
+      interfaces: fakeInterfaces('192.168.31.248', oldIp),
+      requiredIps: [oldIp],
+    })
+    assert.equal(again.created, false, 'the same address keeps the pinned certificate')
+    assert.equal(again.fingerprint, first.fingerprint)
+    // A certificate cached on an earlier Wi-Fi / IPv6 lease lacks the new
+    // address in its IP SAN, so hostname verification would fail every time.
+    const moved = await ensureTlsMaterial(target, logger, {
+      interfaces: fakeInterfaces('192.168.31.248', newIp),
+      requiredIps: [newIp],
+    })
+    assert.equal(moved.created, true)
+    assert.notEqual(moved.fingerprint, first.fingerprint)
+    const ips = certificateIpAddresses(moved.cert)
+    assert.ok(ips.includes(newIp))
+    assert.equal(ips.includes(oldIp), false, 'the stale address does not linger in the new SAN')
+  })
+
+  it('compares certificate IP SAN entries in canonical IPv6 form', () => {
+    assert.equal(coversAddresses(
+      ['240E:398:B4D4:9EF0:0:0:0:0'],
+      ['240e:398:b4d4:9ef0::'],
+    ), true)
+    assert.equal(coversAddresses(['192.168.31.248'], ['192.168.31.248']), true)
+    assert.equal(coversAddresses(['192.168.31.248'], ['192.168.31.249']), false)
+    assert.equal(coversAddresses([], []), true)
   })
 
 

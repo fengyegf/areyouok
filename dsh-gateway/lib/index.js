@@ -36,6 +36,7 @@ import { MdnsAdvertiser } from './mdns.js'
 import { ensureTlsMaterial } from './tls.js'
 import { ensureClientPki } from './mtls.js'
 import { mountPanel } from './panel-routes.js'
+import { enumerateAddresses } from './panel.js'
 import { watchTurnEnds } from './turns.js'
 import { ActivityTracker, watchSessionEvents } from './activity.js'
 import {
@@ -263,11 +264,17 @@ export function createGateway(options) {
       await auth.load()
       if (disposed) return ports
       // `certDomains` rides into the SAN so a DDNS name keeps verifying after
-      // the ISP renumbers the IPv6 underneath it; a stored certificate that no
-      // longer covers those names is re-issued inside `ensureTlsMaterial`.
+      // the ISP renumbers the IPv6 underneath it. The current preferred public
+      // address is checked as well: a certificate cached on an earlier Wi-Fi /
+      // IPv6 lease has a stale IP SAN and every phone fails hostname
+      // verification until it is re-issued inside `ensureTlsMaterial`.
+      const primaryPublic = enumerateAddresses().public[0]
       const tls = config.httpsPort === 0
         ? null
-        : await ensureTlsMaterial(dir, logger, { certDomains: config.certDomains })
+        : await ensureTlsMaterial(dir, logger, {
+            certDomains: config.certDomains,
+            requiredIps: primaryPublic === undefined ? [] : [primaryPublic],
+          })
       if (disposed) return ports
 
       /**
