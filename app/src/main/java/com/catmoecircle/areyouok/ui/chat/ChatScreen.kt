@@ -127,6 +127,7 @@ import com.catmoecircle.areyouok.gateway.protocol.QuestionAnswer
 import com.catmoecircle.areyouok.gateway.protocol.ReasoningEffort
 import com.catmoecircle.areyouok.gateway.protocol.SendMessageRequest
 import com.catmoecircle.areyouok.gateway.protocol.SessionGoal
+import com.catmoecircle.areyouok.gateway.protocol.SessionTimelineTree
 import com.catmoecircle.areyouok.gateway.protocol.SessionTodo
 import com.catmoecircle.areyouok.gateway.protocol.SessionSummary
 import com.catmoecircle.areyouok.gateway.protocol.ActivitySubagent
@@ -179,6 +180,7 @@ import top.yukonga.miuix.kmp.icon.extended.Community
 import top.yukonga.miuix.kmp.icon.extended.Edit
 import top.yukonga.miuix.kmp.icon.extended.Folder
 import top.yukonga.miuix.kmp.icon.extended.More
+import top.yukonga.miuix.kmp.icon.extended.Tasks
 
 /** 输入框胶囊高度，聚焦前后保持一致。 */
 private val ComposerHeight = 50.dp
@@ -281,6 +283,8 @@ fun ChatScreen(modifier: Modifier = Modifier) {
     var sidebarOpen by rememberSaveable { mutableStateOf(false) }
     // 右侧「团队协作」面板（顶部「更多」菜单里的入口）：与左侧边栏互斥。
     var teamPanelOpen by rememberSaveable { mutableStateOf(false) }
+    // 右侧「时间线」看板（顶部「更多」菜单里的入口）：与团队协作、左侧边栏互斥。
+    var timelinePanelOpen by rememberSaveable { mutableStateOf(false) }
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
     var pairing by remember { mutableStateOf(false) }
     var pairError by remember { mutableStateOf<String?>(null) }
@@ -534,8 +538,11 @@ fun ChatScreen(modifier: Modifier = Modifier) {
     // 用「上一次的会话 id」比较，首次组合/旋转恢复（rememberSaveable）不会误关。
     var lastPanelSessionId by remember { mutableStateOf(selectedSessionId) }
     LaunchedEffect(selectedSessionId, connection.isOnline) {
-        if (teamPanelOpen && (selectedSessionId != lastPanelSessionId || !connection.isOnline)) {
+        if ((teamPanelOpen || timelinePanelOpen) &&
+            (selectedSessionId != lastPanelSessionId || !connection.isOnline)
+        ) {
             teamPanelOpen = false
+            timelinePanelOpen = false
         }
         lastPanelSessionId = selectedSessionId
     }
@@ -653,15 +660,25 @@ fun ChatScreen(modifier: Modifier = Modifier) {
             // 左上菜单按钮仍然打开左侧边栏；右侧「更多」菜单里的团队协作打开右侧面板。
             onOpenSidebar = {
                 teamPanelOpen = false
+                timelinePanelOpen = false
                 sidebarOpen = true
             },
             onOpenTeamPanel = {
                 focusManager.clearFocus()
                 sidebarOpen = false
+                timelinePanelOpen = false
                 teamPanelOpen = true
             },
             teamPanelOpen = teamPanelOpen,
             onDismissTeamPanel = { teamPanelOpen = false },
+            timelinePanelOpen = timelinePanelOpen,
+            onOpenTimeline = {
+                focusManager.clearFocus()
+                sidebarOpen = false
+                teamPanelOpen = false
+                timelinePanelOpen = true
+            },
+            onDismissTimelinePanel = { timelinePanelOpen = false },
             teamActivity = teamActivity,
             teamActivityUnsupported = teamActivityUnsupported,
             runningSubagentSessionIds = runningSubagentSessionIds,
@@ -987,6 +1004,10 @@ fun ChatScreenContent(
     teamPanelOpen: Boolean = false,
     onOpenTeamPanel: () -> Unit = {},
     onDismissTeamPanel: () -> Unit = {},
+    /** 右侧「时间线」看板（顶部「更多」→「时间线」打开，或点输入框进度条打开）。 */
+    timelinePanelOpen: Boolean = false,
+    onOpenTimeline: () -> Unit = {},
+    onDismissTimelinePanel: () -> Unit = {},
     /** 团队活动数据（`GET /v1/sessions/{id}/activity`）；null 表示还没拉到，显示空态。 */
     teamActivity: TeamActivity? = null,
     /** 当前网关没有 activity 端点（旧 dsh-gateway）：面板显示降级提示。 */
@@ -1068,6 +1089,11 @@ fun ChatScreenContent(
         onDismissTeamPanel()
     }
 
+    // 时间线看板打开时返回键先收面板；看板内部的详情页会再注册更靠后的 BackHandler。
+    BackHandler(enabled = timelinePanelOpen) {
+        onDismissTimelinePanel()
+    }
+
     // 只读预览打开时返回键回团队面板（最后注册，优先级最高）。
     BackHandler(enabled = subagentPreview != null) {
         onCloseSubagentPreview()
@@ -1133,6 +1159,12 @@ fun ChatScreenContent(
         ?.takeIf { !it.isSubagent }
         ?.todos
         .orEmpty()
+    // ---- 时间线（DSH `timeline` 投影；summary:false，由网关补种 + 增量推送） ------
+    // 子代理会话不展示（与 goal / todos 一致）；旧网关没有该投影时为 null。
+    val timeline = state.selectedSession
+        ?.takeIf { !it.isSubagent }
+        ?.timeline
+    val timelineTree = timeline?.activeTree
     // 默认收起成一排；切换会话后回到收起态。
     var todoExpanded by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(state.selectedSessionId) { todoExpanded = false }
@@ -1327,6 +1359,16 @@ fun ChatScreenContent(
                     sendMenuOpen = !sendMenuOpen
                 },
                 onDismissSendMenu = { sendMenuOpen = false },
+                timelineTree = timelineTree,
+                onTimelineClick = {
+                    // 进度条与底部浮层互斥；点进度条直接打开右上角「更多」里的时间线看板。
+                    sendMenuOpen = false
+                    goalMenuOpen = false
+                    composerMenu = ComposerMenu.NONE
+                    headerMoreOpen = false
+                    focusManager.clearFocus()
+                    onOpenTimeline()
+                },
                 todos = todos,
                 todoExpanded = todoExpanded,
                 onToggleTodo = { todoExpanded = !todoExpanded },
@@ -1619,6 +1661,11 @@ fun ChatScreenContent(
                         headerMoreOpen = false
                         onOpenTeamPanel()
                     },
+                    onOpenTimeline = {
+                        focusManager.clearFocus()
+                        headerMoreOpen = false
+                        onOpenTimeline()
+                    },
                 )
             }
         }
@@ -1647,6 +1694,14 @@ fun ChatScreenContent(
             unsupported = teamActivityUnsupported,
             onDismiss = onDismissTeamPanel,
             onOpenSubagent = onOpenSubagent,
+        )
+
+        // 右侧时间线看板：从「更多 → 时间线」或输入框进度条打开；任务树 / 报告 / 详情都在面板内。
+        TimelinePanel(
+            open = timelinePanelOpen,
+            timeline = timeline,
+            sessionRunning = state.running,
+            onDismiss = onDismissTimelinePanel,
         )
 
         // 子智能体只读对话页：全屏盖住聊天；主聊天的草稿/滚动/选中会话都不受影响。
@@ -1923,11 +1978,12 @@ private fun ChatHeaderActions(
  * 18dp 投影、18dp 横向内边距、15sp 标题）。
  *
  * 行内只保留左侧图标 + 名称（不带说明和右侧箭头），与桌面端会话「更多」菜单一致。
- * 第一项是团队协作（原先靠右上连接胶囊打开），后续功能继续往下加。
+ * 第一项是团队协作（原先靠右上连接胶囊打开），第二项是时间线看板。
  */
 @Composable
 private fun HeaderMoreMenu(
     onOpenTeamPanel: () -> Unit,
+    onOpenTimeline: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colorScheme = MaterialTheme.colorScheme
@@ -1941,35 +1997,55 @@ private fun HeaderMoreMenu(
         contentColor = colorScheme.onSurface,
     ) {
         Column(modifier = Modifier.padding(vertical = 8.dp)) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(
-                        onClickLabel = stringResource(R.string.header_more_team),
-                        role = Role.Button,
-                        onClick = onOpenTeamPanel,
-                    )
-                    .padding(horizontal = 18.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    imageVector = MiuixIcons.Regular.Community,
-                    contentDescription = null,
-                    tint = colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(20.dp),
-                )
-                Spacer(Modifier.width(12.dp))
-                Text(
-                    text = stringResource(R.string.header_more_team),
-                    color = colorScheme.onSurface,
-                    fontSize = 15.sp,
-                    lineHeight = 20.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
+            HeaderMenuRow(
+                icon = MiuixIcons.Regular.Community,
+                label = stringResource(R.string.header_more_team),
+                onClick = onOpenTeamPanel,
+            )
+            HeaderMenuRow(
+                icon = MiuixIcons.Regular.Tasks,
+                label = stringResource(R.string.header_more_timeline),
+                onClick = onOpenTimeline,
+            )
         }
+    }
+}
+
+/** 「更多」菜单里的一行：左侧 20dp 图标 + 15sp 名称。 */
+@Composable
+private fun HeaderMenuRow(
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit,
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(
+                onClickLabel = label,
+                role = Role.Button,
+                onClick = onClick,
+            )
+            .padding(horizontal = 18.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(20.dp),
+        )
+        Spacer(Modifier.width(12.dp))
+        Text(
+            text = label,
+            color = colorScheme.onSurface,
+            fontSize = 15.sp,
+            lineHeight = 20.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -2031,6 +2107,9 @@ private fun ChatComposerDock(
     sendMenuOpen: Boolean = false,
     onOpenSendMenu: () -> Unit = {},
     onDismissSendMenu: () -> Unit = {},
+    /** 当前活动任务树（DSH `timeline` 投影）；null 时托盘里没有时间线进度条。 */
+    timelineTree: SessionTimelineTree? = null,
+    onTimelineClick: () -> Unit = {},
     /** 当前会话的任务清单（DSH `todos` 投影）；空列表时托盘里没有任务卡片。 */
     todos: List<SessionTodo> = emptyList(),
     /** 任务清单是否展开（默认收起成一排，点行切换）。 */
@@ -2144,11 +2223,17 @@ private fun ChatComposerDock(
                     )
                 }
             }
-            // 输入框背后的通用托盘：任务清单 → 目标卡片 → 待发送消息，三者可以同时存在。
+            // 输入框背后的通用托盘：时间线进度条 → 任务清单 → 目标卡片 → 待发送消息。
             val tray: ComposerTrayContent? = if (
-                todos.isNotEmpty() || goal != null || pendingMessages.isNotEmpty()
+                timelineTree != null || todos.isNotEmpty() || goal != null || pendingMessages.isNotEmpty()
             ) {
                 {
+                    if (timelineTree != null) {
+                        TimelineProgressCard(
+                            tree = timelineTree,
+                            onClick = onTimelineClick,
+                        )
+                    }
                     if (todos.isNotEmpty()) {
                         TodoCard(
                             todos = todos,

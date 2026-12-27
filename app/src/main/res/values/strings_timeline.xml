@@ -1,0 +1,93 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- DSH 时间线（timeline 投影）：输入框进度条 + 右上角更多里的任务树 / 报告看板。 -->
+<resources>
+    <string name="header_more_timeline">时间线</string>
+
+    <string name="timeline_panel_title">时间线</string>
+    <string name="timeline_panel_subtitle">任务树与定时报告</string>
+    <string name="timeline_panel_close">关闭时间线</string>
+    <string name="timeline_tab_tasks">任务树</string>
+    <string name="timeline_tab_reports">报告</string>
+    <string name="timeline_loading">正在加载时间线…</string>
+    <string name="timeline_loading_hint">若一直显示，请确认已启用 DSH 时间线插件并更新 dsh-gateway</string>
+    <string name="timeline_empty_tasks">还没有任务树</string>
+    <string name="timeline_empty_tasks_hint">把需要多步完成的任务交给智能体，它会在这里列出任务和进度；简单回复不会建任务树</string>
+    <string name="timeline_empty_reports">此时间范围内没有报告</string>
+    <string name="timeline_empty_reports_hint">时间线插件会在后台生成定时报告</string>
+
+    <string name="timeline_progress">进度</string>
+    <string name="timeline_task_count">%1$d/%2$d 项任务已完成</string>
+    <string name="timeline_elapsed">已用 %1$s</string>
+    <string name="timeline_remaining_estimate">剩余约 %1$s</string>
+    <string name="timeline_duration_lt_minute">不足 1 分钟</string>
+    <string name="timeline_duration_minutes">%1$d 分钟</string>
+    <string name="timeline_duration_hours_minutes">%1$d 小时 %2$d 分钟</string>
+    <string name="timeline_duration_days_hours">%1$d 天 %2$d 小时</string>
+
+    <string name="timeline_dock_open">打开时间线看板</string>
+    <string name="timeline_dock_semantics">任务进度，%1$s，%2$s%%</string>
+
+    <string name="timeline_status_pending">待开始</string>
+    <string name="timeline_status_active">进行中</string>
+    <string name="timeline_status_paused">已暂停</string>
+    <string name="timeline_status_blocked">已阻塞</string>
+    <string name="timeline_status_done">已完成</string>
+    <string name="timeline_status_retired">已移出计划</string>
+    <string name="timeline_status_unknown">未知</string>
+
+    <string name="timeline_tree_previous">上一棵任务树</string>
+    <string name="timeline_tree_next">下一棵任务树</string>
+    <string name="timeline_tree_choice">选择任务树</string>
+    <string name="timeline_tree_position">%1$d / %2$d</string>
+    <string name="timeline_task_expand">展开子任务</string>
+    <string name="timeline_task_collapse">折叠子任务</string>
+    <string name="timeline_task_open">查看任务详情</string>
+    <string name="timeline_task_untitled">未命名任务</string>
+    <string name="timeline_task_latest_note">最新进展</string>
+    <string name="timeline_task_weight">权重</string>
+    <string name="timeline_task_completed_units">完成步数</string>
+    <string name="timeline_task_details">详情</string>
+    <string name="timeline_task_history">更改记录</string>
+    <string name="timeline_task_history_empty">暂无更改记录</string>
+    <string name="timeline_task_history_weight">权重 %1$s</string>
+    <string name="timeline_task_unavailable">此任务已不在当前计划中</string>
+    <string name="timeline_back">返回</string>
+    <string name="timeline_details_unavailable">详情已不可用</string>
+
+    <string name="timeline_report_level">层级 %1$d</string>
+    <string name="timeline_report_open">查看报告详情</string>
+    <string name="timeline_report_scroll_hint">竖轴是时间，越往下越早 · 上下滑动查看更早的报告；点列头聚焦，再点一次等宽显示</string>
+    <string name="timeline_report_time_axis">时间</string>
+    <string name="timeline_report_now_label">现在 · %1$s</string>
+    <string name="timeline_report_history_label">历史 · %1$s</string>
+    <string name="timeline_report_focus_column">聚焦 %1$s 列</string>
+    <string name="timeline_report_equal_columns">等宽显示所有列</string>
+    <string name="timeline_report_return_now">回到现在</string>
+    <string name="timeline_report_jump_latest">跳转到最后一份报告</string>
+    <string name="timeline_report_no_activity">无活动</string>
+    <string name="timeline_report_empty_excerpt">暂无进展摘要</string>
+    <string name="timeline_report_time_range">%1$s – %2$s</string>
+    <string name="timeline_report_tool_count">%1$d 次工具调用</string>
+    <string name="timeline_report_saved_period">当时的报告间隔：%1$s</string>
+    <string name="timeline_report_work">其中智能体工作 %1$s</string>
+    <string name="timeline_report_progress">进展</string>
+    <string name="timeline_report_uncertainties">待定事项</string>
+    <string name="timeline_report_user_actions">你可以做的事</string>
+    <string name="timeline_report_children">包含的报告 · %1$d</string>
+    <string name="timeline_report_unavailable">此报告已不可用</string>
+    <string name="timeline_report_failed">报告生成失败，会话运行时会自动重试：%1$s</string>
+
+    <string name="timeline_annotations">讨论</string>
+    <string name="timeline_annotation_you">你</string>
+    <string name="timeline_annotation_request">你的请求</string>
+    <string name="timeline_annotation_agent">智能体</string>
+    <string name="timeline_annotation_pending">待回复</string>
+    <string name="timeline_annotation_replied">已回复</string>
+    <string name="timeline_annotation_waiting">等待确认</string>
+    <string name="timeline_annotation_unknown">未确认送达</string>
+    <string name="timeline_annotation_outcome_applied">计划已更新</string>
+    <string name="timeline_annotation_outcome_completed">已完成</string>
+    <string name="timeline_annotation_outcome_unavailable">任务已不在计划中</string>
+    <string name="timeline_annotation_outcome_answered">已回复，状态未变</string>
+    <string name="timeline_annotation_outcome_superseded">已被新请求替代</string>
+</resources>
