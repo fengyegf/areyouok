@@ -17,6 +17,7 @@ import {
   StreamClient,
   createResources,
   libStatus,
+  request,
   startGateway,
   waitForDsh,
   waitForHealth,
@@ -116,5 +117,67 @@ describe('session projection seeding', { skip: reason }, () => {
     )
     assert.equal(event.kind, 'turn.start')
     assert.equal(mock.callsFor('session/projections').length, readsBefore + 1)
+  })
+
+  it('keeps seeded summary:false projections when GET /v1/sessions refreshes the hub', async () => {
+    const timeline = {
+      trees: [
+        {
+          id: 'tree-refresh',
+          title: '刷新保留测试',
+          description: '',
+          tasks: [],
+          createdAt: 1_700_000_000_000,
+        },
+      ],
+      annotations: [],
+      activeTreeId: 'tree-refresh',
+      reports: [],
+      error: null,
+    }
+    const todos = [{ content: '刷新后仍在', status: 'in_progress' }]
+    mock.setResult('session/projections', {
+      kind: 'sequenced',
+      asOfSeq: 60,
+      values: { timeline, todos },
+    })
+    const client = await connect()
+    await client.waitForType('ready')
+    client.send({ t: 'sub', id: 'sub-refresh', topic: 'session:s-gamma' })
+    await client.waitForFrame(
+      (item) => item.t === 'event'
+        && item.topic === 'session:s-gamma'
+        && item.kind === 'session.updated'
+        && item.data?.summary?.projections?.values?.timeline?.activeTreeId === 'tree-refresh',
+      { label: 'seeded timeline session.updated' },
+    )
+
+    // rc.5 的 session/list 行带 projections，但只有 summary 投影 hints。
+    // 直接改 mock 的 session/list 数据：setSessions 会顺带推一份控制流 baseline，
+    // 而真实 DSH 的 baseline 会带完整 timeline；这里只模拟 REST 刷新。
+    mock.sessions.push({
+      sessionId: 's-gamma',
+      updatedAt: 1_700_000_600_000,
+      running: false,
+      blank: false,
+      agentAvailable: true,
+      formatStatus: 'current',
+      cwd: 'E:/work/gamma',
+      projections: {
+        kind: 'sequenced',
+        asOfSeq: 61,
+        values: { title: 'gamma 刷新标题', workingDirectory: 'E:/work/gamma' },
+      },
+    })
+    const seeded = gateway.hub.getSessions().find((session) => session.sessionId === 's-gamma')
+    assert.deepEqual(seeded?.projections?.values?.timeline, timeline)
+    const response = await request(base, '/v1/sessions')
+    assert.equal(response.status, 200)
+    assert.equal(response.json.ok, true)
+
+    const cached = gateway.hub.getSessions().find((session) => session.sessionId === 's-gamma')
+    assert.equal(cached?.title, 'gamma 刷新标题')
+    assert.deepEqual(cached?.projections?.values?.timeline, timeline)
+    assert.deepEqual(cached?.projections?.values?.todos, todos)
   })
 })

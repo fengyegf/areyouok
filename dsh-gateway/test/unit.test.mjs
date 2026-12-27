@@ -529,6 +529,81 @@ describe('hub.js', { skip: reason }, async () => {
     assert.deepEqual(messages.map((message) => message.text), ['hi', 'yo'])
   })
 
+  it('keeps summary:false projections when session/list hints refresh the hub', async () => {
+    const { hub } = await makeHub()
+    const timeline = { trees: [{ id: 'tree-1', title: '计划', tasks: [] }], activeTreeId: 'tree-1', reports: [] }
+    const todos = [{ content: '写测试', status: 'completed' }]
+    hub.applySessions([
+      {
+        sessionId: 's-hint',
+        updatedAt: 10,
+        running: false,
+        blank: false,
+        projections: { kind: 'sequenced', asOfSeq: 5, values: { title: '旧标题' } },
+      },
+    ])
+    // 跟随会话后的精确投影补种（summary:false 的 timeline / todos 只在这里出现）。
+    hub.applySessionSummary({
+      sessionId: 's-hint',
+      projections: { kind: 'sequenced', asOfSeq: 6, values: { timeline, todos } },
+    })
+
+    // GET /v1/sessions 的 session/list 只带 summary 投影 hints，不能抹掉已补种的值。
+    const event = hub.applySessions(
+      [
+        {
+          sessionId: 's-hint',
+          updatedAt: 20,
+          running: false,
+          blank: false,
+          projections: { kind: 'sequenced', asOfSeq: 7, values: { title: '新标题' } },
+        },
+      ],
+      { projectionHints: true },
+    )
+    assert.equal(event?.kind, 'sessions.snapshot')
+    const session = hub.getSessions().find((item) => item.sessionId === 's-hint')
+    assert.equal(session?.title, '新标题')
+    assert.equal(session?.projections?.asOfSeq, 7)
+    assert.deepEqual(session?.projections?.values?.timeline, timeline)
+    assert.deepEqual(session?.projections?.values?.todos, todos)
+
+    // 控制流 baseline 仍是权威快照：没有 timeline 时应按整块替换语义清掉。
+    hub.applySessions([
+      {
+        sessionId: 's-hint',
+        projections: { kind: 'sequenced', asOfSeq: 8, values: { title: '权威快照' } },
+      },
+    ])
+    const authoritative = hub.getSessions().find((item) => item.sessionId === 's-hint')
+    assert.equal(authoritative?.projections?.values?.timeline, undefined)
+    assert.equal(authoritative?.projections?.values?.todos, undefined)
+  })
+
+  it('does not let an older projection seed roll back a newer increment', async () => {
+    const { hub } = await makeHub()
+    const newerTimeline = { trees: [{ id: 'tree-new', title: '新计划', tasks: [] }], activeTreeId: 'tree-new', reports: [] }
+    const olderTimeline = { trees: [{ id: 'tree-old', title: '旧计划', tasks: [] }], activeTreeId: 'tree-old', reports: [] }
+    hub.applySessionSummary({
+      sessionId: 's-race',
+      projections: { kind: 'sequenced', asOfSeq: 20, values: { title: '新标题', timeline: newerTimeline } },
+    })
+    // 补种 RPC 返回得晚，快照水位更旧：只能补齐缺失的 todos，不能覆盖 timeline。
+    hub.applySessionSummary({
+      sessionId: 's-race',
+      projections: {
+        kind: 'sequenced',
+        asOfSeq: 19,
+        values: { title: '旧标题', timeline: olderTimeline, todos: [{ content: '补齐', status: 'pending' }] },
+      },
+    })
+    const session = hub.getSessions().find((item) => item.sessionId === 's-race')
+    assert.deepEqual(session?.projections?.values?.timeline, newerTimeline)
+    assert.equal(session?.projections?.values?.todos?.length, 1)
+    assert.equal(session?.projections?.asOfSeq, 20)
+    assert.equal(session?.title, '新标题')
+  })
+
   it('tracks workspaces and their metadata', async () => {
     const { hub } = await makeHub()
     hub.applyWorkspaces({

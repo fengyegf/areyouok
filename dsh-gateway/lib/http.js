@@ -1488,7 +1488,9 @@ export class ApiServer {
         const value = await this.dsh.call('session/list', { _request: {} })
         const items = Array.isArray(value?.items) ? value.items : Array.isArray(value) ? value : []
         sessions = items
-        this.#hubCall('applySessions', [items])
+        // session/list 只带 summary 投影 hints；不能让它整块覆盖 hub 里由
+        // session/projections 补种的完整投影（todos / timeline 等）。
+        this.#hubCall('applySessions', [items, { projectionHints: true }])
       } catch (error) {
         this.logger.warn?.(`session/list failed: ${error?.code ?? error?.message ?? error}`)
       }

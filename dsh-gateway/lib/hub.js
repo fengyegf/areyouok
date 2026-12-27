@@ -289,9 +289,12 @@ export class EventHub {
    * `$events` 里 api-session/added 的完整摘要降级掉。
    *
    * @param {object[]|{items?:object[],sessions?:object[]}} list
+   * @param {{projectionHints?: boolean}} [options] - `projectionHints: true` 表示这是
+   *   `session/list` 的摘要 hints：只按 key 覆盖已知投影，不能把 hints 里没有的
+   *   `summary:false` 投影（todos / timeline）整块抹掉。
    * @returns {object|null} 广播的 sessions.snapshot 事件。
    */
-  applySessions(list) {
+  applySessions(list, options = {}) {
     const items = Array.isArray(list)
       ? list
       : isRecord(list) && Array.isArray(list.items)
@@ -303,12 +306,16 @@ export class EventHub {
 
     const valid = items.filter((item) => isRecord(item) && text(item.sessionId) !== '')
     const full = valid.some(looksLikeFullSummary)
+    const projectionHints = options?.projectionHints === true
     const applyOne = (item) => {
       const sessionId = text(item.sessionId)
       const merged = this._mergeSummary(this._sessions.get(sessionId), item)
       // baseline 语义：projections 缺 key = 能力不存在，因此整块替换而不是合并。
       if (isRecord(item.projections)) {
-        merged.projections = clone(item.projections)
+        // `session/list` 的 projections 只是 summary 投影 hints；若整块覆盖，
+        // 会把跟随会话时补种的 todos / timeline 等 summary:false 投影一起抹掉。
+        // `_mergeSummary` 已按 key 合并 hints，这里保留它的结果。
+        if (!projectionHints) merged.projections = clone(item.projections)
         const title = item.projections.values?.title
         if (typeof title === 'string') merged.title = title
       }
@@ -995,10 +1002,20 @@ export class EventHub {
     const previousValues = isRecord(previousProjections?.values) ? previousProjections.values : {}
     if (isRecord(incoming.projections)) {
       const incomingValues = isRecord(incoming.projections.values) ? incoming.projections.values : {}
+      const previousSeq = num(previousProjections?.asOfSeq)
+      const incomingSeq = num(incoming.projections.asOfSeq)
+      // 跟随成功后发出的 `session/projections` 是异步补种，可能晚于更新的控制流
+      // 增量到达。旧快照只能补齐之前缺失的 key，不能把已经更新的值回滚；
+      // 否则水位被 Math.max 标成新值，内容却退回了旧快照。
+      const staleSnapshot = previousSeq !== undefined
+        && incomingSeq !== undefined
+        && incomingSeq < previousSeq
       next.projections = {
         kind: incoming.projections.kind === 'cached' ? 'cached' : 'sequenced',
-        asOfSeq: Math.max(num(previousProjections?.asOfSeq) ?? 0, num(incoming.projections.asOfSeq) ?? 0),
-        values: { ...previousValues, ...incomingValues },
+        asOfSeq: Math.max(previousSeq ?? 0, incomingSeq ?? 0),
+        values: staleSnapshot
+          ? { ...incomingValues, ...previousValues }
+          : { ...previousValues, ...incomingValues },
       }
     } else if (Array.isArray(incoming.projectionChanges)) {
       const values = { ...previousValues }
