@@ -5,6 +5,7 @@ import com.catmoecircle.areyouok.gateway.protocol.ActivityJob
 import com.catmoecircle.areyouok.gateway.protocol.ActivitySubagent
 import com.catmoecircle.areyouok.gateway.protocol.EventsPage
 import com.catmoecircle.areyouok.gateway.protocol.HealthResponse
+import com.catmoecircle.areyouok.gateway.protocol.GatewayJson
 import com.catmoecircle.areyouok.gateway.protocol.Intervention
 import com.catmoecircle.areyouok.gateway.protocol.Message
 import com.catmoecircle.areyouok.gateway.protocol.MessagesPage
@@ -24,6 +25,9 @@ import com.catmoecircle.areyouok.gateway.protocol.SessionProjectionValues
 import com.catmoecircle.areyouok.gateway.protocol.SessionProjections
 import com.catmoecircle.areyouok.gateway.protocol.SendMessageRequest
 import com.catmoecircle.areyouok.gateway.protocol.SessionSummary
+import com.catmoecircle.areyouok.gateway.protocol.SessionTimelineTask
+import com.catmoecircle.areyouok.gateway.protocol.SessionTimelineTree
+import com.catmoecircle.areyouok.gateway.protocol.SessionTimelineView
 import com.catmoecircle.areyouok.gateway.protocol.TeamActivity
 import com.catmoecircle.areyouok.gateway.protocol.TeamTaskBrief
 import com.catmoecircle.areyouok.gateway.protocol.Snapshot
@@ -45,6 +49,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -861,6 +866,113 @@ class GatewayRepositoryTest {
         advanceUntilIdle()
 
         assertEquals(true, repository.sessions.value.single().teamEnabled)
+        testScope.cancel()
+    }
+
+    @Test
+    fun `session list refresh and ready snapshot keep the seeded timeline projection`() = runTest {
+        // timeline 是 summary:false 投影：GET /v1/sessions 与 ready snapshot 只带 summary hints。
+        // 跟随会话补种后再刷新列表，不能把进度条 / 任务树所需的完整视图抹掉。
+        val transport = FakeTransport().apply {
+            fakeApi.sessions = listOf(SessionSummary(id = "s1", title = "会话一"))
+        }
+        val testScope = scope(StandardTestDispatcher(testScheduler))
+        val repository = GatewayRepository(transport, testScope)
+        repository.connect(endpoint)
+        advanceUntilIdle()
+
+        val timeline = SessionTimelineView(
+            trees = listOf(
+                SessionTimelineTree(
+                    id = "tree-1",
+                    title = "适配时间线",
+                    tasks = listOf(SessionTimelineTask(id = "task-1", title = "接入进度条")),
+                    createdAt = 100L,
+                ),
+            ),
+            activeTreeId = "tree-1",
+        )
+        transport.emitEvent(
+            seq = 10,
+            kind = "session.updated",
+            data = buildJsonObject {
+                put("sessionId", "s1")
+                put(
+                    "summary",
+                    buildJsonObject {
+                        put("sessionId", "s1")
+                        put(
+                            "projections",
+                            buildJsonObject {
+                                put("kind", "sequenced")
+                                put("asOfSeq", 10)
+                                put(
+                                    "values",
+                                    buildJsonObject {
+                                        put(
+                                            "timeline",
+                                            GatewayJson.json.encodeToJsonElement(
+                                                SessionTimelineView.serializer(),
+                                                timeline,
+                                            ),
+                                        )
+                                    },
+                                )
+                            },
+                        )
+                    },
+                )
+            },
+        )
+        advanceUntilIdle()
+        assertEquals("tree-1", repository.sessions.value.single().timeline?.activeTreeId)
+        assertEquals("接入进度条", repository.sessions.value.single().timeline?.activeTree?.tasks?.single()?.title)
+
+        // 下拉刷新 / GET /v1/sessions：只有 title 等 summary 投影。
+        transport.fakeApi.sessions = listOf(
+            SessionSummary(
+                id = "s1",
+                title = "刷新标题",
+                projections = SessionProjections(
+                    kind = "sequenced",
+                    asOfSeq = 11,
+                    values = SessionProjectionValues(title = "刷新标题"),
+                ),
+            ),
+        )
+        repository.refresh()
+        advanceUntilIdle()
+        val refreshed = repository.sessions.value.single()
+        assertEquals("刷新标题", refreshed.displayTitle)
+        assertEquals("tree-1", refreshed.timeline?.activeTreeId)
+        assertEquals("接入进度条", refreshed.timeline?.activeTree?.tasks?.single()?.title)
+
+        // WS ready snapshot 同样只带 summary hints，也必须保留已补种的 timeline。
+        transport.emit(
+            StreamUpdate.Ready(
+                ReadyFrame(
+                    seq = 100,
+                    snapshot = Snapshot(
+                        sessions = listOf(
+                            SessionSummary(
+                                id = "s1",
+                                title = "快照标题",
+                                projections = SessionProjections(
+                                    kind = "sequenced",
+                                    asOfSeq = 12,
+                                    values = SessionProjectionValues(title = "快照标题"),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        advanceUntilIdle()
+        val snapshot = repository.sessions.value.single()
+        assertEquals("快照标题", snapshot.displayTitle)
+        assertEquals("tree-1", snapshot.timeline?.activeTreeId)
+        assertEquals(1, snapshot.timeline?.trees?.size)
         testScope.cancel()
     }
 

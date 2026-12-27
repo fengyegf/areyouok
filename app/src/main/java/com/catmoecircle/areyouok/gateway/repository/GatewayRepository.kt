@@ -24,6 +24,7 @@ import com.catmoecircle.areyouok.gateway.protocol.Topics
 import com.catmoecircle.areyouok.gateway.protocol.TranslationProvidersResponse
 import com.catmoecircle.areyouok.gateway.protocol.Workspace
 import com.catmoecircle.areyouok.gateway.protocol.bool
+import com.catmoecircle.areyouok.gateway.protocol.carrySeededProjectionsFrom
 import com.catmoecircle.areyouok.gateway.protocol.eventKind
 import com.catmoecircle.areyouok.gateway.protocol.long
 import com.catmoecircle.areyouok.gateway.protocol.mergeWith
@@ -827,7 +828,12 @@ class GatewayRepository(
      */
     private fun normalizeSessions(list: List<SessionSummary>): List<SessionSummary> {
         val selected = _selectedSessionId.value
+        // GET /v1/sessions 与 ready snapshot 只带 summary 投影；todos / timeline 这类
+        // summary:false 投影是跟随会话后由网关补种的，整表刷新时必须按会话保留，
+        // 否则用户停在当前会话里刷新一次列表，进度条和任务树就会凭空消失。
+        val previous = _sessions.value.associateBy { it.id }
         return list
+            .map { session -> session.carrySeededProjectionsFrom(previous[session.id]) }
             .filter { it.id.isNotBlank() && !it.isSubagent }
             .distinctBy { it.id }
             .filter { !it.isBlank || it.id == selected }

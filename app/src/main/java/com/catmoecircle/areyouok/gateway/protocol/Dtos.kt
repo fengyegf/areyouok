@@ -213,6 +213,15 @@ data class SessionSummary(
      */
     val todos: List<SessionTodo>
         get() = projections?.values?.todos.orEmpty()
+
+    /**
+     * 当前会话的时间线视图（DSH `timeline` 投影）；旧网关 / 未启用插件时为 null。
+     *
+     * 与 `todos` 一样是 `summary:false` 投影：跟随会话后由网关补种，之后随
+     * `session.updated` 的投影增量整块更新。
+     */
+    val timeline: SessionTimelineView?
+        get() = projections?.values?.timeline
 }
 
 /** DSH 会话投影（只取 UI 需要的字段，其余忽略）。 */
@@ -257,6 +266,13 @@ data class SessionProjectionValues(
      * 因此合并时「缺省 / null」不覆盖已有列表（见 [mergeWith]）。
      */
     val todos: List<SessionTodo>? = null,
+    /**
+     * 时间线投影（DSH `timeline`，`summary:false`）。
+     *
+     * 整棵 View（任务树 / 讨论 / 报告）由服务端每次整块下发；列表刷新等
+     * summary hints 不带该键，合并时缺省保留旧值（见 [mergeWith]）。
+     */
+    val timeline: SessionTimelineView? = null,
 )
 
 /**
@@ -1184,6 +1200,38 @@ private fun SessionProjectionValues?.mergeWith(other: SessionProjectionValues?):
         // （解析成 null），只有跟随会话补的精确快照/任务变更才带。缺省时保留旧值，
         // 否则一次普通会话刷新就会把任务清单抹掉；空清单是 `[]`，能正常清除。
         todos = other.todos ?: todos,
+        // `timeline` 同样是 summary:false 投影：普通列表刷新 / 只带其它 key 的增量
+        // 解析成 null，必须保留已经补种的完整视图；空视图是对象 `{trees:[]}`。
+        timeline = other.timeline ?: timeline,
+    )
+}
+
+/**
+ * 列表刷新（`GET /v1/sessions` / WS snapshot）只带 summary 投影 hints：
+ * 对其中缺失的 `summary:false` 投影（todos / timeline）保留本地已补种的值。
+ *
+ * 若远端带了非空值，则直接使用远端；空数组 / 空视图对象是权威值，可以清除。
+ */
+fun SessionSummary.carrySeededProjectionsFrom(previous: SessionSummary?): SessionSummary {
+    val previousProjections = previous?.projections ?: return this
+    val oldValues = previousProjections.values ?: return this
+    val currentValues = projections?.values
+    val todos = currentValues?.todos ?: oldValues.todos
+    val timeline = currentValues?.timeline ?: oldValues.timeline
+    if (todos == null && timeline == null) return this
+    if (currentValues?.todos != null && currentValues.timeline != null) return this
+    val baseProjections = projections ?: SessionProjections(
+        kind = previousProjections.kind,
+        asOfSeq = previousProjections.asOfSeq,
+    )
+    val baseValues = currentValues ?: SessionProjectionValues()
+    return copy(
+        projections = baseProjections.copy(
+            values = baseValues.copy(
+                todos = todos,
+                timeline = timeline,
+            ),
+        ),
     )
 }
 
